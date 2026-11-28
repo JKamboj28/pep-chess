@@ -1,750 +1,330 @@
-/* eslint-disable no-console */
 "use strict";
 
-const http = require("http");
-const crypto = require("crypto");
+const http = require("node:http");
+const path = require("node:path");
+const fs = require("node:fs");
+const { createHash, randomBytes } = require("node:crypto");
 const express = require("express");
 const cors = require("cors");
 const { Server } = require("socket.io");
-const { Chess } = require("chess.js");
-
-const PORT = Number(process.env.PORT || 4000);
-
-// ---- Clock config (5 min default) ----
-const INITIAL_CLOCK_MS = Number(process.env.INITIAL_CLOCK_MS || 5 * 60 * 1000);
-const CLOCK_TICK_MS = Number(process.env.CLOCK_TICK_MS || 1000);
-
-const app = express();
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
-
-const server = http.createServer(app);
-const io = new Server(server, {
-  cors: { origin: true, credentials: true },
-});
-
-const games = new Map(); // gameId -> game
-
-function newToken() {
-  return crypto.randomBytes(24).toString("hex");
-}
-function newGameId() {
-  return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
-}
-function nowMs() {
-  return Date.now();
-}
-
-// Node 18+ has global fetch
-const _fetch = globalThis.fetch;
-
-function seatFromToken(game, token) {
-  if (!token) return "spectator";
-  if (token === game.tokens.white) return "white";
-  if (token === game.tokens.black) return "black";
-  return "spectator";
-}
-
-// ---------------- Clock helpers ----------------
-function ensureClock(game) {
-  if (game.clock) return;
-  // Fallback if clock wasn't initialized (shouldn't happen)
-  game.clock = {
-    whiteMs: INITIAL_CLOCK_MS,
-    blackMs: INITIAL_CLOCK_MS,
-    initialMs: INITIAL_CLOCK_MS,
-    incrementMs: 0,
-    running: false,
-    active: "w", // 'w' | 'b'
-    lastTs: null,
-  };
-}
-
-function startClockIfReady(game) {
-  ensureClock(game);
-  if (game.clock.running) return;
-  if (!game.tokens.black) return; // only once 2 players exist
-  if (game.status !== "playing") return;
-
-  game.clock.running = true;
-  game.clock.active = "w"; // white starts
-  game.clock.lastTs = nowMs();
-}
-
-function pauseClock(game) {
-  if (!game.clock) return;
-  game.clock.running = false;
-  game.clock.lastTs = null;
-}
-
-function tickClock(game) {
-  if (!game.clock?.running) return;
-  if (game.status !== "playing") return;
-
-  const now = nowMs();
-  const last = game.clock.lastTs ?? now;
-  const elapsed = now - last;
-  if (elapsed <= 0) return;
-
-  if (game.clock.active === "w") game.clock.whiteMs -= elapsed;
-  else game.clock.blackMs -= elapsed;
-
-  game.clock.lastTs = now;
-
-  // timeout check
-  if (game.clock.whiteMs <= 0 || game.clock.blackMs <= 0) {
-    game.status = "ended";
-    game.reason = "timeout";
-    game.result =
-      game.clock.whiteMs <= 0 && game.clock.blackMs <= 0
-        ? "1/2-1/2"
-        : game.clock.whiteMs <= 0
-          ? "0-1"
-          : "1-0";
-    pauseClock(game);
-  }
-}
-
-function stateFor(game) {
-  return {
-    gameId: game.id,
-    status: game.status, // waiting | playing | ended
-    fen: game.chess.fen(),
-    pgn: game.chess.pgn({ newline_char: "\n" }),
-    turn: game.chess.turn(), // 'w' | 'b'
-    moves: game.moves, // [{from,to,san}]
-    result: game.result || "",
-    reason: game.reason || "",
-    drawOffer: game.drawOffer || null, // 'white'|'black'|null
-    drawOfferCount: game.drawOfferCount || { white: 0, black: 0 },
-
-    // PEP info - hide wallet addresses, only share stake and escrow addresses
-    pep: {
-      stake: game.pep.stake,
-      matchId: game.pep.matchId,
-      whiteEscrow: game.pep.whiteEscrow,
-      blackEscrow: game.pep.blackEscrow,
-      status: game.pep.status,
-      error: game.pep.error,
-      // Boolean flags so each side knows if address is set (without revealing it)
-      whiteAddressSet: !!game.pep.whiteAddress,
-      blackAddressSet: !!game.pep.blackAddress,
-    },
-
-    // clock fields (top-level + nested for compatibility)
-    whiteTimeMs: game.clock?.whiteMs ?? null,
-    blackTimeMs: game.clock?.blackMs ?? null,
-    clock: game.clock
-      ? {
-          whiteMs: game.clock.whiteMs,
-          blackMs: game.clock.blackMs,
-          initialMs: game.clock.initialMs,
-          incrementMs: game.clock.incrementMs,
-          running: game.clock.running,
-          active: game.clock.active,
-        }
-      : null,
-
-    players: {
-      white: game.tokens.white ? { connected: !!game.connected.white } : null,
-      black: game.tokens.black ? { connected: !!game.connected.black } : null,
-    },
-  };
-}
-
-function endIfGameOver(game) {
-  if (game.status === "ended") return;
-
-  if (!game.chess.isGameOver()) {
-    game.status = game.tokens.black ? "playing" : "waiting";
-    return;
-  }
-
-  game.status = "ended";
-  pauseClock(game);
-
-  if (game.chess.isCheckmate()) {
-    const loserTurn = game.chess.turn(); // side to move is checkmated
-    const winner = loserTurn === "w" ? "black" : "white";
-    game.result = winner === "white" ? "1-0" : "0-1";
-    game.reason = "checkmate";
-    return;
-  }
-
-  if (game.chess.isStalemate()) {
-    game.result = "1/2-1/2";
-    game.reason = "stalemate";
-    return;
-  }
-
-  if (game.chess.isThreefoldRepetition()) {
-    game.result = "1/2-1/2";
-    game.reason = "threefold repetition";
-    return;
-  }
-
-  if (game.chess.isInsufficientMaterial()) {
-    game.result = "1/2-1/2";
-    game.reason = "insufficient material";
-    return;
-  }
-
-  game.result = "1/2-1/2";
-  game.reason = "draw";
-}
-
-function broadcastState(game) {
-  io.to(game.id).emit("state", stateFor(game));
-}
-
-// ------------- HTTP -------------
-app.get("/health", (_, res) => res.json({ ok: true }));
-
-// Create a new online game
-app.post("/api/games", (req, res) => {
-  const id = newGameId();
-
-  // Accept time control from client (default to 5+0 if not provided)
-  const timeMs = Number(req.body?.timeMs) || INITIAL_CLOCK_MS;
-  const incrementMs = Number(req.body?.incrementMs) || 0;
-
-  // Accept color preference from client (default to "white")
-  let colorPref = req.body?.colorPref || "white";
-  if (colorPref === "random") {
-    colorPref = Math.random() < 0.5 ? "white" : "black";
-  }
-  const creatorColor = colorPref === "black" ? "black" : "white";
-  const joinerColor = creatorColor === "white" ? "black" : "white";
-
-  // Accept stake and creator's address from client
-  const stake = req.body?.stake ? Number(req.body.stake) : null;
-  const creatorAddress = req.body?.creatorAddress || null;
-
-  const game = {
-    id,
-    createdAt: nowMs(),
-    status: "waiting",
-    chess: new Chess(),
-    creatorColor, // Store which color the creator chose
-    tokens: {
-      white: creatorColor === "white" ? newToken() : null,
-      black: creatorColor === "black" ? newToken() : null,
-    },
-    connected: {
-      white: false,
-      black: false,
-    },
-    moves: [],
-    drawOffer: null,
-    drawOfferCount: { white: 0, black: 0 }, // Track how many times each player offered a draw
-    result: "",
-    reason: "",
-
-    pep: {
-      stake: stake,
-      whiteAddress: creatorColor === "white" ? creatorAddress : null,
-      blackAddress: creatorColor === "black" ? creatorAddress : null,
-      matchId: null,
-      whiteEscrow: null,
-      blackEscrow: null,
-      status: null,
-      error: null,
-    },
-
-    clock: {
-      whiteMs: timeMs,
-      blackMs: timeMs,
-      initialMs: timeMs,
-      incrementMs: incrementMs,
-      running: false,
-      active: "w",
-      lastTs: null,
-    },
-  };
-
-  games.set(id, game);
-
-  res.json({
-    gameId: id,
-    token: game.tokens[creatorColor],
-    color: creatorColor,
-    state: stateFor(game),
-  });
-});
-
-// Join an existing game (joiner gets the remaining color)
-app.post("/api/games/:id/join", (req, res) => {
-  const id = (req.params.id || "").trim();
-  const game = games.get(id);
-
-  if (!game) return res.json({ error: "Game not found." });
-
-  // Find which color is available (the one without a token)
-  let joinerColor;
-  if (!game.tokens.white) {
-    joinerColor = "white";
-  } else if (!game.tokens.black) {
-    joinerColor = "black";
-  } else {
-    return res.json({ error: "Game already has 2 players." });
-  }
-
-  game.tokens[joinerColor] = newToken();
-  game.status = "playing";
- // startClockIfReady(game);
-
-  res.json({
-    gameId: game.id,
-    token: game.tokens[joinerColor],
-    color: joinerColor,
-    state: stateFor(game),
-  });
-
-  broadcastState(game);
-});
-
-const API_BASE = process.env.PEPCHESS_API_URL || "http://127.0.0.1:8001";
-
-// Create PEP match (any player, but only once)
-// Uses stored addresses from set_pep_info - addresses are private to each player
-app.post("/api/games/:id/pep/create", async (req, res) => {
-  const id = (req.params.id || "").trim();
-  const game = games.get(id);
-  if (!game) return res.status(404).json({ error: "Game not found." });
-
-  const { token } = req.body || {};
-  const seat = seatFromToken(game, token);
-  if (seat === "spectator") {
-    return res.status(403).json({ error: "Only players can create the PEP match." });
-  }
-
-  // Prevent creating multiple PEP matches
-  if (game.pep.matchId) {
-    return res.status(400).json({ error: "PEP match already exists." });
-  }
-
-  // Use stored addresses and stake (set via set_pep_info socket event)
-  const stake = game.pep.stake;
-  const whiteAddress = game.pep.whiteAddress;
-  const blackAddress = game.pep.blackAddress;
-
-  if (!stake || stake <= 0) {
-    return res.status(400).json({ error: "Stake must be set before creating PEP match." });
-  }
-  if (!whiteAddress) {
-    return res.status(400).json({ error: "White address not set. White player must enter their address." });
-  }
-  if (!blackAddress) {
-    return res.status(400).json({ error: "Black address not set. Black player must enter their address." });
-  }
-
-  if (!_fetch) {
-    return res.status(500).json({ error: "Server fetch() not available. Use Node 18+ or add node-fetch." });
-  }
-
-  try {
-    const r = await _fetch(`${API_BASE}/api/matches`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        white_address: whiteAddress,
-        black_address: blackAddress,
-        stake: Number(stake),
-      }),
-    });
-
-    const data = await r.json();
-    if (!r.ok) return res.status(400).json({ error: data });
-    game.pep.matchId = data.matchId;
-    game.pep.whiteEscrow = data.whiteEscrow;
-    game.pep.blackEscrow = data.blackEscrow;
-    game.pep.status = data.status || "created";
-    game.pep.error = null;
-
-    broadcastState(game);
-    return res.json({ ok: true, pep: game.pep });
-  } catch (e) {
-    game.pep.error = "pep create failed";
-    broadcastState(game);
-    return res.status(500).json({ error: "Failed to create match" });
-  }
-});
-
-// Poll PEP match status (proxy to Python backend so browser doesn't need port 8001)
-app.get("/api/games/:id/pep/status", async (req, res) => {
-  const id = (req.params.id || "").trim();
-  const game = games.get(id);
-  if (!game) return res.status(404).json({ error: "Game not found." });
-
-  if (!game.pep.matchId) {
-    return res.status(400).json({ error: "No PEP match created yet." });
-  }
-
-  try {
-    const r = await _fetch(`${API_BASE}/api/matches/${game.pep.matchId}`);
-    const data = await r.json();
-    if (!r.ok) return res.status(r.status).json(data);
-
-    // Update local game pep status from backend response
-    if (data.status) game.pep.status = data.status;
-
-    return res.json(data);
-  } catch (e) {
-    return res.status(500).json({ error: "Failed to reach PEP backend." });
-  }
-});
-
-// Report PEP match result (proxy to Python backend)
-app.post("/api/games/:id/pep/result", async (req, res) => {
-  const id = (req.params.id || "").trim();
-  const game = games.get(id);
-  if (!game) return res.status(404).json({ error: "Game not found." });
-
-  const { token, result } = req.body || {};
-  const seat = seatFromToken(game, token);
-  if (seat === "spectator") {
-    return res.status(403).json({ error: "Only players can report results." });
-  }
-
-  if (!game.pep.matchId) {
-    return res.status(400).json({ error: "No PEP match to settle." });
-  }
-
-  try {
-    const r = await _fetch(`${API_BASE}/api/matches/${game.pep.matchId}/result`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ result }),
-    });
-
-    const data = await r.json();
-    if (!r.ok) return res.status(r.status).json(data);
-
-    if (data.status) game.pep.status = data.status;
-    broadcastState(game);
-    return res.json(data);
-  } catch (e) {
-    return res.status(500).json({ error: "Failed to report result to PEP backend." });
-  }
-});
-
-// Abort PEP match - broadcasts status to both players
-app.post("/api/games/:id/pep/abort", async (req, res) => {
-  const id = (req.params.id || "").trim();
-  const game = games.get(id);
-  if (!game) return res.status(404).json({ error: "Game not found." });
-
-  const { token } = req.body || {};
-  const seat = seatFromToken(game, token);
-  if (seat === "spectator") {
-    return res.status(403).json({ error: "Only players can abort." });
-  }
-
-  if (!game.pep.matchId) {
-    return res.status(400).json({ error: "No PEP match to abort." });
-  }
-
-  if (game.pep.status === "aborted") {
-    return res.status(400).json({ error: "Match already aborted." });
-  }
-
-  try {
-    const r = await _fetch(`${API_BASE}/api/matches/${game.pep.matchId}/abort`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-    });
-
-    const data = await r.json();
-    if (!r.ok) return res.status(400).json({ error: data });
-
-    // Update game state and broadcast to both players
-    game.pep.status = "aborted";
-    game.status = "ended";
-    game.reason = "aborted";
-    game.result = "";
-    pauseClock(game);
-
-    broadcastState(game);
-    return res.json({ ok: true, ...data });
-  } catch (e) {
-    return res.status(500).json({ error: "Failed to abort match" });
-  }
-});
-
-// ------------- Socket.io -------------
-io.on("connection", (socket) => {
-  socket.on("join_game", ({ gameId, token }) => {
-  const id = (gameId || "").trim();
-  const game = games.get(id);
-
-  if (!game) {
-    socket.emit("error_msg", { error: "Game not found." });
-    return;
-  }
-
-  let seat = seatFromToken(game, token);
-
-  // ✅ If someone joins from an invite link (no token) and black is free, assign them as black
-  if (seat === "spectator" && !game.tokens.black) {
-    game.tokens.black = newToken();
-    game.status = "playing";
-    token = game.tokens.black;
-    seat = "black";
-  }
-
-  socket.data.gameId = game.id;
-  socket.data.token = token;
-  socket.data.seat = seat;
-
-  socket.join(game.id);
-
-  if (seat === "white" || seat === "black") {
-    game.connected[seat] = true;
-  }
-
-  // send token back so client can store it
-  socket.emit("joined", { seat, token, state: stateFor(game) });
-  broadcastState(game);
-});
-
-  // IMPORTANT: do NOT trust gameId/token from client after join.
-  function getBoundGame() {
-    const id = (socket.data.gameId || "").trim();
-    if (!id) return null;
-    return games.get(id) || null;
-  }
-
-  // Set PEP info (stake and player's own wallet address)
-  socket.on("set_pep_info", ({ stake, address }) => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") {
-      return socket.emit("error_msg", { error: "Only players can set PEP info." });
-    }
-
-    // Can't change PEP info once match is created
-    if (game.pep.matchId) {
-      return socket.emit("error_msg", { error: "Cannot change PEP info after match is created." });
-    }
-
-    // Update stake (any player can set/update before match creation)
-    if (stake !== undefined && stake !== null) {
-      game.pep.stake = Number(stake) || null;
-    }
-
-    // Update this player's address only
-    if (address !== undefined) {
-      if (seat === "white") {
-        game.pep.whiteAddress = address || null;
-      } else {
-        game.pep.blackAddress = address || null;
-      }
-    }
-
-    broadcastState(game);
-  });
-
-  socket.on("move", ({ from, to, promotion }) => {
-    const game = getBoundGame();
-    if (!game) {
-      socket.emit("error_msg", { error: "Game not found." });
-      return;
-    }
-
-    const token = socket.data.token;
-    const seat = seatFromToken(game, token);
-    if (seat !== "white" && seat !== "black") {
-      socket.emit("error_msg", { error: "Invalid token." });
-      return;
-    }
-
-    if (game.status === "ended") {
-      socket.emit("error_msg", { error: "Game already ended." });
-      return;
-    }
-
-    if (game.status !== "playing") {
-      socket.emit("error_msg", { error: "Game not started." });
-      return;
-    }
-
-    // Start clock on first move (prevents deposit-confirm waiting from timing out)
-    if (!game.clock?.running) startClockIfReady(game);
-
-    // charge thinking time before move
-    tickClock(game);
-    if (game.status === "ended") {
-      broadcastState(game);
-      return;
-    }
-
-    const expectedTurn = seat === "white" ? "w" : "b";
-    if (game.chess.turn() !== expectedTurn) {
-      socket.emit("error_msg", { error: "Not your turn." });
-      return;
-    }
-
+const { RoomStore } = require("./room-store");
+const { escrowService } = require("./escrow");
+const { seats, other, GameError, admissionToken, issueToken, seatFor, stakeValue, initializeChess, createGame, clockAt, updateClock,
+  startIfReady, checkFlag, takeAction } = require("./game");
+
+function createServer(options = {}) {
+  const now = options.now || Date.now;
+  const dbPath = options.dbPath || process.env.PEP_ROOMS_DB || path.join(__dirname, "data", "rooms.sqlite");
+  const clockMs = Number(options.clockMs || process.env.INITIAL_CLOCK_MS || 300000);
+  const tickMs = Number(options.tickMs || process.env.CLOCK_TICK_MS || 1000);
+  const pollMs = Number(options.pollMs || process.env.PEP_POLL_MS || 5000);
+  const maxRooms = Number(options.maxRooms || process.env.PEP_MAX_ROOMS || 2000);
+  if (![tickMs, pollMs, clockMs, maxRooms].every(n => Number.isSafeInteger(n) && n > 0) ||
+      clockMs < 1000 || clockMs > 86400000) throw new Error("Invalid game server configuration.");
+
+  const app = express();
+  app.disable("x-powered-by");
+  const server = http.createServer(app);
+  const origins = new Set(String(options.origins ?? process.env.PUBLIC_ORIGINS ?? "").split(",").map(x => x.trim()).filter(Boolean));
+  function originAllowed(req) {
+    const origin = req.headers.origin;
+    if (!origin) return true;
     try {
-      const mv = game.chess.move({
-        from,
-        to,
-        promotion: promotion || undefined,
-      });
-
-      if (!mv) {
-        socket.emit("error_msg", { error: "Illegal move." });
-        return;
-      }
-
-      game.moves.push({ from: mv.from, to: mv.to, san: mv.san });
-      game.drawOffer = null;
-
-      // Add increment to the player who just moved, then switch clock to opponent
-      if (game.clock?.running) {
-        // Player who moved is opposite of current turn (after move)
-        const movedColor = game.chess.turn() === "w" ? "b" : "w";
-        const increment = game.clock.incrementMs || 0;
-        if (increment > 0) {
-          if (movedColor === "w") game.clock.whiteMs += increment;
-          else game.clock.blackMs += increment;
-        }
-        game.clock.active = game.chess.turn();
-        game.clock.lastTs = nowMs();
-      }
-
-      endIfGameOver(game);
-      broadcastState(game);
-    } catch (e) {
-      socket.emit("error_msg", { error: "Move failed." });
-    }
-  });
-
-  socket.on("offer_draw", () => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") return socket.emit("error_msg", { error: "Invalid token." });
-    if (game.status !== "playing") return;
-
-    // Check draw offer cap (3 per player)
-    const MAX_DRAW_OFFERS = 3;
-    if (game.drawOfferCount[seat] >= MAX_DRAW_OFFERS) {
-      return socket.emit("error_msg", { error: `You can only offer draw ${MAX_DRAW_OFFERS} times per game.` });
-    }
-
-    game.drawOffer = seat;
-    game.drawOfferCount[seat]++;
-    broadcastState(game);
-  });
-
-  socket.on("accept_draw", () => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") return socket.emit("error_msg", { error: "Invalid token." });
-    if (game.status !== "playing") return;
-
-    if (!game.drawOffer || game.drawOffer === seat) {
-      return socket.emit("error_msg", { error: "No opponent draw offer to accept." });
-    }
-
-    game.status = "ended";
-    game.result = "1/2-1/2";
-    game.reason = "agreed draw";
-    game.drawOffer = null;
-    pauseClock(game);
-
-    broadcastState(game);
-  });
-
-  socket.on("decline_draw", () => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") return socket.emit("error_msg", { error: "Invalid token." });
-    if (game.status !== "playing") return;
-
-    // Can only decline if there's an offer from opponent
-    if (!game.drawOffer || game.drawOffer === seat) {
-      return socket.emit("error_msg", { error: "No opponent draw offer to decline." });
-    }
-
-    game.drawOffer = null;
-    broadcastState(game);
-  });
-
-  socket.on("resign", () => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") return socket.emit("error_msg", { error: "Invalid token." });
-    if (game.status === "ended") return;
-
-    const winner = seat === "white" ? "black" : "white";
-    game.status = "ended";
-    game.result = winner === "white" ? "1-0" : "0-1";
-    game.reason = "resignation";
-    game.drawOffer = null;
-    pauseClock(game);
-
-    broadcastState(game);
-  });
-
-  // Abort game (before any moves or before current player has moved)
-  socket.on("abort", () => {
-    const game = getBoundGame();
-    if (!game) return socket.emit("error_msg", { error: "Game not found." });
-
-    const seat = seatFromToken(game, socket.data.token);
-    if (seat !== "white" && seat !== "black") return socket.emit("error_msg", { error: "Invalid token." });
-    if (game.status === "ended") return;
-
-    // Can only abort before the current player has made a move
-    // White can abort if no moves made, Black can abort if <= 1 move made
-    const moveCount = game.moves.length;
-    const canAbort = (seat === "white" && moveCount === 0) || (seat === "black" && moveCount <= 1);
-
-    if (!canAbort) {
-      return socket.emit("error_msg", { error: "Cannot abort after making a move. Use resign instead." });
-    }
-
-    game.status = "ended";
-    game.result = "";
-    game.reason = "aborted";
-    game.drawOffer = null;
-    pauseClock(game);
-
-    broadcastState(game);
-  });
-
-  socket.on("disconnect", () => {
-    const game = getBoundGame();
-    if (!game) return;
-
-    const seat = socket.data.seat;
-    if (seat === "white" || seat === "black") {
-      game.connected[seat] = false;
-      broadcastState(game);
-    }
-  });
-});
-
-// Global ticker: broadcast updated clock
-setInterval(() => {
-  for (const game of games.values()) {
-    if (game.status !== "playing") continue;
-    if (!game.clock?.running) continue;
-    tickClock(game);
-    broadcastState(game);
+      const url = new URL(origin);
+      return ["http:", "https:"].includes(url.protocol) && (url.host === req.headers.host || origins.has(origin));
+    } catch { return false; }
   }
-}, CLOCK_TICK_MS);
+  app.use((req, res, next) => {
+    if (!originAllowed(req)) return res.status(403).json({ error: "Origin not allowed." });
+    next();
+  });
+  app.use(cors((req, cb) => cb(null, { origin: originAllowed(req) && (req.headers.origin || false) })));
+  app.use(express.json({ limit: "8kb" }));
+  const io = new Server(server, {
+    serveClient: false, maxHttpBufferSize: 8192,
+    cors: { origin: true }, allowRequest: (req, cb) => cb(null, originAllowed(req))
+  });
+  const store = new RoomStore(dbPath);
+  const games = new Map();
+  const sockets = new Map();
+  const lastSeen = store.lastSeen();
+  for (const saved of store.all()) {
+    const game = initializeChess(saved);
+    if (game.clock.running) {
+      // Preserve time spent while we were online. Gracefully stopped and
+      // unplanned downtime both pause the match rather than flagging a player.
+      updateClock(game, Math.max(lastSeen, game.clock.lastTs));
+      game.clock.lastTs = now();
+      store.save(game);
+    }
+    games.set(game.id, game);
+  }
+  function connected(game, seat) { return Boolean(sockets.get(game.id + ":" + seat)?.size); }
+  function tryStart(game) { return startIfReady(game, connected(game, "white"), connected(game, "black"), now()); }
+  function state(game, seat = null) {
+    const time = now();
+    const clock = clockAt(game, time);
+    const p = game.pep;
+    return {
+      gameId: game.id, creatorColor: game.creator, revision: game.revision, serverNow: time, status: game.status, fen: game.chess.fen(),
+      turn: game.chess.turn(), pgn: game.chess.pgn(), moves: game.moves, result: game.result, reason: game.reason,
+      drawOffer: game.drawOffer, drawOfferCount: game.drawOfferCount, whiteTimeMs: clock.whiteMs, blackTimeMs: clock.blackMs, clock,
+      players: Object.fromEntries(seats.map(s => [s, game.tokens[s] ? { connected: connected(game, s) } : null])),
+      pep: {
+        stake: p.stake, status: p.status, chain: p.chain, error: p.error, whiteAddressSet: !!p.whiteAddress, blackAddressSet: !!p.blackAddress,
+        escrowAddress: seat ? (p[seat + "Escrow"] || null) : null,
+        whiteEscrow: seat === "white" ? p.whiteEscrow : null, blackEscrow: seat === "black" ? p.blackEscrow : null,
+        matchId: seat ? p.matchId : null, whiteDeposit: p.whiteDeposit, blackDeposit: p.blackDeposit, confirmedDeposits: p.confirmedDeposits,
+        txIds: seat ? p.txIds : [], networkFee: p.networkFee, paymentMessage: p.paymentMessage,
+        whiteDepositExact: p.whiteDepositExact, blackDepositExact: p.blackDepositExact, networkFeeExact: p.networkFeeExact,
+        whiteExtraAmount: p.whiteExtraAmount || 0, blackExtraAmount: p.blackExtraAmount || 0,
+        whiteExtraRefunded: !!p.whiteExtraRefunded, blackExtraRefunded: !!p.blackExtraRefunded
+      }
+    };
+  }
+  function broadcast(game) {
+    for (const seat of seats) if (connected(game, seat)) io.to(game.id + ":" + seat).emit("state", state(game, seat));
+  }
+  function commit(game) {
+    game.revision++;
+    game.updatedAt = now();
+    store.save(game);
+    broadcast(game);
+  }
+  const escrow = escrowService({
+    apiBase: options.apiBase ?? process.env.PEPCHESS_API_URL ?? "http://127.0.0.1:8001",
+    token: options.serviceToken ?? process.env.PEP_SERVICE_TOKEN, fetchImpl: options.fetchImpl,
+    commit, tryStart, pollMs, now
+  });
+  const roomById = id => {
+    const game = typeof id === "string" && games.get(id.trim().toLowerCase());
+    if (!game) throw new GameError(404, "Game not found.");
+    return game;
+  };
+  const checkClock = game => {
+    if (checkFlag(game, now())) {
+      commit(game);
+      void escrow.schedule(game, true);
+      return true;
+    }
+    return false;
+  };
+  const player = (game, token) => {
+    const seat = seatFor(game, token);
+    if (!seat) throw new GameError(403, "A valid seat token is required.");
+    return seat;
+  };
+  const reqSeat = (req, game) => player(game, req.get("authorization")?.replace(/^Bearer /i, "") || req.body?.token);
+  function requestKey(req) {
+    const key = req.get("x-request-id");
+    if (!key) return null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)) {
+      throw new GameError(400, "Expected a random UUID request identifier.");
+    }
+    return key.toLowerCase();
+  }
+  function admission(game, color, token) { return { gameId: game.id, token, color, state: state(game, color) }; }
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`mp-server listening on :${PORT}`);
-});
+  app.use(["/api", "/health"], (req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+  app.get("/health", route(async (_, res) => {
+    res.json({ ok: true, multiplayer: true, transport: "socket", ...await escrow.health() });
+  }));
+  app.post("/api/games", route(async (req, res) => {
+    const body = req.body || {};
+    const key = requestKey(req);
+    const keyedId = key && createHash("sha256").update("pep-chess:room:" + key).digest("hex").slice(0, 12);
+    const existingAdmission = () => {
+      const existing = key && games.get(keyedId);
+      if (!existing) return null;
+      const token = admissionToken(existing, existing.creator, key);
+      if (seatFor(existing, token) !== existing.creator) throw new GameError(409, "Create a new room with a new request identifier.");
+      return admission(existing, existing.creator, token);
+    };
+    let prior = existingAdmission();
+    if (prior) return res.json(prior);
+    const stake = stakeValue(body.stake);
+    const capabilities = stake ? await escrow.health() : null;
+    if (stake && !capabilities.stakingAvailable) throw new GameError(503, "The PEP wallet is offline. Free rooms are available.");
+    prior = existingAdmission(); // Wallet readiness may have yielded to a concurrent retry.
+    if (prior) return res.json(prior);
+    if (games.size >= maxRooms) throw new GameError(503, "The game server has reached its room limit.");
+    let id = keyedId || randomBytes(6).toString("hex");
+    while (games.has(id)) id = randomBytes(6).toString("hex");
+    const { game, creator, token } = createGame(id, body, now(), clockMs, key);
+    if (stake) game.pep.chain = capabilities.chain;
+    store.save(game);
+    games.set(id, game);
+    res.status(201).json(admission(game, creator, token));
+  }));
+  app.get("/api/games/:id", route((req, res) => {
+    const game = roomById(req.params.id);
+    checkClock(game);
+    const seat = req.headers.authorization ? reqSeat(req, game) : null;
+    res.json(state(game, seat));
+  }));
+  app.post("/api/games/:id/join", route((req, res) => {
+    const game = roomById(req.params.id);
+    const seat = other(game.creator);
+    const key = requestKey(req);
+    if (key && game.tokens[seat]) {
+      const retryToken = admissionToken(game, seat, key);
+      if (seatFor(game, retryToken) === seat) return res.json(admission(game, seat, retryToken));
+    }
+    if (game.status === "ended") throw new GameError(409, "This game has ended.");
+    if (game.tokens[seat]) throw new GameError(409, "Both seats are taken. Reconnect with your saved seat.");
+    if (stakeValue(req.body?.expectedStake) !== game.pep.stake || (req.body?.expectedChain && req.body.expectedChain !== game.pep.chain)) {
+      throw new GameError(409, "Confirm this room’s stake and wallet network before joining.");
+    }
+    const token = issueToken(game, seat, key);
+    game.status = game.pep.stake ? "funding" : "waiting";
+    commit(game);
+    res.json(admission(game, seat, token));
+  }));
+  app.get("/api/games/:id/pep/status", route((req, res) => {
+    const game = roomById(req.params.id);
+    res.json(state(game, reqSeat(req, game)).pep);
+  }));
+  app.post("/api/games/:id/pep/create", route(async (req, res) => {
+    const game = roomById(req.params.id);
+    const seat = reqSeat(req, game);
+    if (!game.pep.stake || !game.pep.whiteAddress || !game.pep.blackAddress) throw new GameError(409, "Both payout addresses are required.");
+    if (game.status === "ended") throw new GameError(409, "This game has ended.");
+    await escrow.schedule(game, true);
+    res.json({ ok: !game.pep.error, pep: state(game, seat).pep });
+  }));
+  app.post("/api/games/:id/pep/result", route(async (req, res) => {
+    const game = roomById(req.params.id);
+    const seat = reqSeat(req, game);
+    checkClock(game);
+    if (!game.pep.matchId || game.status !== "ended" || !game.result) throw new GameError(409, "No completed result to settle.");
+    const outcome = { "1-0": "white", "0-1": "black", "1/2-1/2": "draw" }[game.result];
+    if (req.body?.result && req.body.result !== outcome) throw new GameError(409, "The result does not match the game.");
+    await escrow.schedule(game, true);
+    res.json(state(game, seat).pep);
+  }));
+  app.post("/api/games/:id/pep/abort", route(async (req, res) => {
+    const game = roomById(req.params.id);
+    const seat = reqSeat(req, game);
+    if (!game.pep.stake) throw new GameError(409, "This room is free.");
+    checkClock(game);
+    if (game.reason !== "aborted") {
+      takeAction(game, seat, "abort", {}, now());
+      commit(game);
+    }
+    await escrow.schedule(game, true);
+    res.json(state(game, seat).pep);
+  }));
+  app.use("/api", (_, res) => res.status(404).json({ error: "Unknown API route." }));
+  const dist = path.resolve(options.distPath || path.join(__dirname, "..", "dist"));
+  app.use(express.static(dist, { index: false, dotfiles: "deny" }));
+  app.get(["/", "/room/:id", "/play", "/play/:id"], (req, res, next) => {
+    const entry = path.join(dist, "index.html");
+    if (fs.existsSync(entry)) return res.sendFile(entry);
+    next();
+  });
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err instanceof GameError) return res.status(err.status).json({ error: err.message });
+    if (err.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid JSON." });
+    if (err.type === "entity.too.large") return res.status(413).json({ error: "Request is too large." });
+    console.error("Game request failed:", err.message);
+    return res.status(500).json({ error: "The game request could not be saved." });
+  });
+
+  function unbind(socket) {
+    const { gameId, seat } = socket.data;
+    if (!gameId) return;
+    const key = gameId + ":" + seat;
+    const members = sockets.get(key);
+    members?.delete(socket.id);
+    if (!members?.size) sockets.delete(key);
+    socket.leave(key);
+    delete socket.data.gameId;
+    delete socket.data.seat;
+    const game = games.get(gameId);
+    if (game) broadcast(game);
+  }
+  io.on("connection", socket => {
+    const handle = fn => (raw, ack) => {
+      const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      const reply = typeof raw === "function" ? raw : ack;
+      try {
+        const result = fn(body);
+        if (typeof reply === "function") reply({ ok: true, ...result });
+      } catch (err) {
+        const error = err instanceof GameError ? err.message : "The game operation could not be saved.";
+        if (!(err instanceof GameError)) console.error("Socket action failed:", err.message);
+        socket.emit("error_msg", { error });
+        if (typeof reply === "function") reply({ ok: false, error });
+      }
+    };
+    socket.on("join_game", handle(body => {
+      const game = roomById(body.gameId);
+      const seat = player(game, body.token);
+      if (socket.data.gameId !== game.id || socket.data.seat !== seat) {
+        unbind(socket);
+        const key = game.id + ":" + seat;
+        if (!sockets.has(key)) sockets.set(key, new Set());
+        sockets.get(key).add(socket.id);
+        socket.join(key);
+        socket.data.gameId = game.id;
+        socket.data.seat = seat;
+      }
+      if (tryStart(game)) commit(game);
+      checkClock(game);
+      const payload = { seat, state: state(game, seat) };
+      socket.emit("joined", payload);
+      broadcast(game);
+      return payload;
+    }));
+    const actions = ["move", "offer_draw", "accept_draw", "decline_draw", "resign", "abort", "set_pep_info"];
+    for (const event of actions) socket.on(event, handle(body => {
+      const game = roomById(socket.data.gameId);
+      checkClock(game);
+      if (body.revision != null && body.revision !== game.revision) throw new GameError(409, "The position changed. Try again.");
+      takeAction(game, socket.data.seat, event, body, now());
+      commit(game);
+      void escrow.schedule(game, true);
+    }));
+    socket.on("disconnect", () => unbind(socket));
+  });
+  function tick() {
+    const time = now();
+    if (Array.from(games.values()).some(game => game.clock.running)) store.heartbeat(time);
+    for (const game of games.values()) {
+      // Remove unused free rooms only. Paid-room records (including refunds)
+      // are evidence needed to recover and reconcile after outages.
+      if (!game.pep.stake && !game.clock.running && !connected(game, "white") && !connected(game, "black") &&
+          time - game.updatedAt > 7 * 86400000) {
+        store.remove(game.id);
+        games.delete(game.id);
+        continue;
+      }
+      if (!checkClock(game) && game.clock.running) broadcast(game);
+      void escrow.schedule(game);
+    }
+  }
+  const timer = setInterval(tick, tickMs);
+  timer.unref();
+  let closing;
+  function close() {
+    if (!closing) closing = (async () => {
+      clearInterval(timer);
+      await new Promise(resolve => io.close(resolve));
+      await escrow.stop();
+      store.heartbeat(now());
+      store.close();
+    })();
+    return closing;
+  }
+  return { server, close, tick };
+}
+
+if (require.main === module) {
+  const instance = createServer();
+  const port = Number(process.env.PORT || 4000);
+  instance.server.listen(port, process.env.HOST || "0.0.0.0", () => console.log("PEP Chess listening on port " + port));
+  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => { void instance.close(); });
+}
+module.exports = { createServer };
