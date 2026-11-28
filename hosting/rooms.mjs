@@ -1,3 +1,4 @@
+import depositGameOrigin from './deposit-origin.cjs';
 import { GameError, applyAction, freshGame, opposite, present, snapshot, syncClock } from './game.mjs';
 
 const RETENTION = 30 * 86400000;
@@ -140,10 +141,12 @@ export async function roomApi(request,env,now=Date.now()) {
   const {pathname,origin} = new URL(request.url);
   if (pathname === '/health' || pathname === '/api/health') {
     if (request.method !== 'GET') return response({error:'Method not allowed.'},405);
+    const configured = depositGameOrigin(env.PEP_DEPOSIT_GAME_URL);
+    const capabilities = {stakingAvailable:false,transport:'polling',depositGameUrl:configured === origin ? null : configured};
     try {
       await getDB(env).prepare('SELECT id FROM pond_rooms LIMIT 1').first();
-      return response({ok:true,multiplayer:true,stakingAvailable:false,transport:'polling'});
-    } catch { return response({ok:false,multiplayer:false,stakingAvailable:false,transport:'polling',error:'Room storage is unavailable.'},503); }
+      return response({ok:true,multiplayer:true,...capabilities});
+    } catch { return response({ok:false,multiplayer:false,...capabilities,error:'Room storage is unavailable.'},503); }
   }
   if (!pathname.startsWith('/api/')) return null;
   try {

@@ -1,6 +1,13 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback,
+} from "react";
 import { Chess } from "chess.js";
 import Board from "./pond/Board.jsx";
+import { palettes, opponents, inks } from "./pond/board-tools.js";
 import {
   newGame,
   moveLocal,
@@ -10,19 +17,8 @@ import {
 } from "./pond/local.js";
 import Bot from "./pond/bot.worker.js?worker&inline";
 import { useRooms } from "./pond/rooms.js";
-import {
-  Icon,
-  IconButton,
-  Modal,
-} from "./pond/ui.jsx";
-import {
-  asset,
-  side,
-  fmt,
-  read,
-  save,
-  download,
-} from "./pond/util.js";
+import { Icon, IconButton, Modal } from "./pond/ui.jsx";
+import { asset, side, fmt, read, save, download } from "./pond/util.js";
 import "./App.css";
 
 const modes = { bot: "Pond Bot", online: "Online", local: "Pass & play" };
@@ -102,7 +98,10 @@ function Player({ color, name, clock, active, bot, captures }) {
     <div className={"player " + (active ? "active" : "")}>
       <div className={"avatar " + (color === "b" ? "night" : "")}>
         {bot ? (
-          <img src={asset("/pond/pepecoin.png")} alt="" />
+          <img
+            src={asset(opponents[bot]?.portrait || "/pond/pepecoin.png")}
+            alt=""
+          />
         ) : (
           <Icon name="pawn" size={22} />
         )}
@@ -184,7 +183,9 @@ function restored() {
   try {
     const g = read("game", null);
     if (g && new Chess(g.fen) && Array.isArray(g.moves) && g.clock) return g;
-  } catch { /* This optional browser feature is unavailable. */ }
+  } catch {
+    /* This optional browser feature is unavailable. */
+  }
   return newGame(blank);
 }
 export default function App() {
@@ -192,8 +193,12 @@ export default function App() {
   const [game, setGame] = useState(restored),
     [armed, setArmed] = useState(() => read("armed", false)),
     [onlineView, setOnlineView] = useState(() => !!read("seat", null));
-  const invite = new URLSearchParams(location.search).get("game") || "";
-  const [setup, setSetup] = useState(() => (invite ? "online" : game.mode)),
+  const query = new URLSearchParams(location.search);
+  const invite = query.get("game") || "";
+  const depositLink = query.get("mode") === "deposit";
+  const [setup, setSetup] = useState(() =>
+      invite || depositLink ? "online" : game.mode,
+    ),
     [level, setLevel] = useState(game.level || "medium"),
     [color, setColor] = useState(game.color || "w"),
     [time, setTime] = useState(() => loadTime(game));
@@ -213,7 +218,34 @@ export default function App() {
     [stake, setStake] = useState(""),
     [address, setAddress] = useState(""),
     [preview, setPreview] = useState(null);
-  const [configure, setConfigure] = useState(() => !!invite);
+  const [configure, setConfigure] = useState(() => !!invite || depositLink);
+  const [roomType, setRoomType] = useState(depositLink ? "deposit" : "free");
+  const [motion, setMotion] = useState(() => read("motion", "smooth"));
+  const [premove, setPremove] = useState(() => read("premove", true));
+  const [boardSize, setBoardSize] = useState(() => read("boardSize", "large"));
+  const [drawMode, setDrawMode] = useState(false),
+    [ink, setInk] = useState("green"),
+    [focus, setFocus] = useState(false);
+  const [drawEpoch, setDrawEpoch] = useState(0);
+  const [quickThemes, setQuickThemes] = useState(false);
+  useEffect(() => {
+    save("motion", motion);
+    save("premove", premove);
+    save("boardSize", boardSize);
+  }, [motion, premove, boardSize]);
+  useEffect(() => {
+    if (!focus) return;
+    const exit = (e) => {
+      if (e.key === "Escape") setFocus(false);
+    };
+    window.addEventListener("keydown", exit);
+    return () => window.removeEventListener("keydown", exit);
+  }, [focus]);
+  const wallet = rooms.health?.stakingAvailable === true;
+  const handoff = rooms.health?.depositGameUrl;
+  const amountOkay =
+    /^(?:[1-9]\d{0,6}|10000000)(?:\.\d{1,8})?$/.test(stake.trim()) &&
+    Number(stake) <= 10000000;
   const ctx = useRef(null),
     hintWorker = useRef(null);
   const online = Boolean(onlineView && rooms.session && rooms.state);
@@ -257,7 +289,7 @@ export default function App() {
     return game.mode === "bot"
       ? c === game.color
         ? "You"
-        : "Pond Bot"
+        : opponents[game.level].name
       : side(c) + " player";
   }
   const soundMove = useCallback(() => {
@@ -275,13 +307,17 @@ export default function App() {
       osc.connect(gain).connect(a.destination);
       osc.start();
       osc.stop(a.currentTime + 0.07);
-    } catch { /* This optional browser feature is unavailable. */ }
+    } catch {
+      /* This optional browser feature is unavailable. */
+    }
   }, [sound]);
   function unlock() {
     try {
       if (!ctx.current && window.AudioContext) ctx.current = new AudioContext();
       ctx.current?.resume().catch(() => {});
-    } catch { /* This optional browser feature is unavailable. */ }
+    } catch {
+      /* This optional browser feature is unavailable. */
+    }
   }
   useEffect(() => {
     const t = setInterval(() => {
@@ -322,12 +358,22 @@ export default function App() {
       return;
     const worker = new Bot();
     const position = game.fen;
+    const startTime = Date.now();
+    let replyTimer;
     worker.onmessage = (e) => {
       if (e.data)
-        setGame((g) =>
-          g.fen === position && g.id === game.id
-            ? moveLocal(g, e.data, Date.now())
-            : g,
+        replyTimer = setTimeout(
+          () =>
+            setGame((g) =>
+              g.fen === position && g.id === game.id
+                ? moveLocal(g, e.data, Date.now())
+                : g,
+            ),
+          Math.max(
+            0,
+            (game.timeMs && game.timeMs <= 120000 ? 420 : 900) -
+              (Date.now() - startTime),
+          ),
         );
     };
     worker.onerror = () =>
@@ -337,7 +383,10 @@ export default function App() {
       level: game.level,
       previousPositions: [game.initialFen, ...game.moves.map((m) => m.after)],
     });
-    return () => worker.terminate();
+    return () => {
+      clearTimeout(replyTimer);
+      worker.terminate();
+    };
   }, [
     armed,
     online,
@@ -347,6 +396,7 @@ export default function App() {
     game.turn,
     game.color,
     game.level,
+    game.timeMs,
     game.mode,
     game.id,
     game.status,
@@ -369,7 +419,14 @@ export default function App() {
       save("archive", entries);
       return entries;
     });
-  }, [active.status, active.id, active.mode, active.moves, active.result, active.reason]);
+  }, [
+    active.status,
+    active.id,
+    active.mode,
+    active.moves,
+    active.result,
+    active.reason,
+  ]);
   useEffect(() => {
     if (rooms.error) setMessage(rooms.error);
   }, [rooms.error]);
@@ -450,7 +507,9 @@ export default function App() {
         id = joinId.trim();
         try {
           id = new URL(id).searchParams.get("game") || id;
-        } catch { /* This optional browser feature is unavailable. */ }
+        } catch {
+          /* This optional browser feature is unavailable. */
+        }
         if (!id) throw Error("Enter an invite code or link.");
         if (preview?.id !== id) {
           const r = await fetch(
@@ -460,7 +519,12 @@ export default function App() {
           );
           if (!r.ok) throw Error("Room could not be found.");
           const s = await r.json();
-          setPreview({ id, stake: s.pep?.stake, chain: s.pep?.chain, clock: s.clock });
+          setPreview({
+            id,
+            stake: s.pep?.stake,
+            chain: s.pep?.chain,
+            clock: s.clock,
+          });
           setModal("join");
           return;
         }
@@ -472,7 +536,7 @@ export default function App() {
             color === "random" ? "random" : color === "w" ? "white" : "black",
           timeMs: mins * 60000,
           incrementMs: inc * 1000,
-          stake: join ? undefined : stake || undefined,
+          stake: join || roomType !== "deposit" ? undefined : stake.trim(),
           expectedStake: join ? preview?.stake || 0 : undefined,
           expectedChain: join ? preview?.chain : undefined,
         },
@@ -511,7 +575,9 @@ export default function App() {
       <Player
         color={c}
         name={who(c)}
-        bot={!online && game.mode === "bot" && c !== game.color}
+        bot={
+          !online && game.mode === "bot" && c !== game.color ? game.level : null
+        }
         captures={moves
           .slice(0, ply)
           .filter((m) => m.color === c && m.captured)
@@ -545,7 +611,19 @@ export default function App() {
       .catch(() => setMessage(txt)) || setMessage(txt);
   }
   return (
-    <div className={"app theme-" + palette}>
+    <div
+      className={
+        "app theme-" +
+        palette +
+        " size-" +
+        boardSize +
+        (focus ? " board-focus" : "")
+      }
+      style={{
+        "--lightsq": (palettes[palette] || palettes.pond)[1],
+        "--darksq": (palettes[palette] || palettes.pond)[2],
+      }}
+    >
       <header className="mast">
         <div className="mast-in">
           <a className="brand" href="#play" onClick={() => setModal("")}>
@@ -611,13 +689,72 @@ export default function App() {
               <span>
                 <span className="board-mark">▦</span> Chessboard
               </span>
-              <button className="subtle" onClick={() => setModal("display")}>
-                Board settings
-              </button>
+              <div className="board-nav">
+                <button
+                  className="theme-trigger"
+                  aria-label="Board colours"
+                  title="Board colours"
+                  aria-expanded={quickThemes}
+                  onClick={() => setQuickThemes(!quickThemes)}
+                >
+                  <i className="swatch" />
+                </button>
+                <button className="subtle" onClick={() => setModal("display")}>
+                  Board settings
+                </button>
+                <button
+                  className="subtle"
+                  aria-pressed={focus}
+                  onClick={() => {
+                    setFocus(!focus);
+                    if (!focus) window.scrollTo?.(0, 0);
+                  }}
+                >
+                  {focus ? "Exit focus" : "Focus"}
+                </button>
+              </div>
             </div>
+            {quickThemes && (
+              <div className="quick-palettes">
+                {Object.entries(palettes).map(([id, [label, a, b]]) => (
+                  <button
+                    type="button"
+                    key={id}
+                    aria-label={"Use " + label + " board"}
+                    title={label}
+                    aria-pressed={id === palette}
+                    onClick={() => {
+                      setPalette(id);
+                      setQuickThemes(false);
+                    }}
+                    style={{ "--sw1": a, "--sw2": b }}
+                  >
+                    <i className="swatch" />
+                  </button>
+                ))}
+              </div>
+            )}
             {playerRow(opposite)}
             <Board
-              key={fen + ":" + orientation}
+              key={active.id + ":" + drawEpoch}
+              player={player}
+              canQueue={
+                premove &&
+                live &&
+                active.status === "playing" &&
+                (online ? rooms.connected : game.mode === "bot" && armed) &&
+                active.turn !== player
+              }
+              queueEnabled={premove}
+              playing={live && active.status === "playing"}
+              connected={!online || rooms.connected}
+              ply={ply}
+              duration={
+                { off: 0, quick: 150, smooth: 280, slow: 420 }[motion] ?? 280
+              }
+              drawMode={drawMode}
+              ink={ink}
+              onNotice={setMessage}
               fen={fen}
               orientation={orientation}
               canMove={canMove}
@@ -658,6 +795,41 @@ export default function App() {
                   onClick={() => pick(ply + 1)}
                 />
               </div>
+            </div>
+            <div className="plan-tools">
+              <button
+                className={"tool-toggle" + (drawMode ? " on" : "")}
+                aria-pressed={drawMode}
+                onClick={() => setDrawMode(!drawMode)}
+              >
+                <Icon name="draw" />
+                Draw
+              </button>
+              {drawMode ? (
+                <>
+                  <div className="ink-choices">
+                    {Object.entries(inks).map(([k, c]) => (
+                      <button
+                        key={k}
+                        aria-label={k + " ink"}
+                        aria-pressed={ink === k}
+                        onClick={() => setInk(k)}
+                        style={{ background: c }}
+                      />
+                    ))}
+                  </div>
+                  <button
+                    className="subtle"
+                    onClick={() => setDrawEpoch((x) => x + 1)}
+                  >
+                    Clear
+                  </button>
+                </>
+              ) : (
+                <small>
+                  Right-drag for an arrow · right-click for a circle
+                </small>
+              )}
             </div>
             {!live && (
               <button
@@ -703,12 +875,72 @@ export default function App() {
                     </div>
                   </Group>
                   {setup === "bot" && (
-                    <Group label="Bot difficulty">
+                    <Group label="Choose your opponent">
+                      <div className="bot-lineup">
+                        {Object.entries(opponents).map(([k, o]) => (
+                          <button
+                            key={k}
+                            aria-pressed={level === k}
+                            className={level === k ? "active" : ""}
+                            onClick={() => setLevel(k)}
+                          >
+                            <img src={asset(o.portrait)} alt="" />
+                            <strong>{o.name}</strong>
+                            <small>{o.tag}</small>
+                          </button>
+                        ))}
+                      </div>
+                      <p className="bot-notes">
+                        {opponents[level].detail} <span>Elo: unrated.</span>
+                      </p>
+                    </Group>
+                  )}
+                  {setup === "online" && (
+                    <Group label="Room type">
                       <Choices
-                        items={Object.entries(levels)}
-                        value={level}
-                        choose={setLevel}
+                        items={[
+                          ["free", "Free online"],
+                          ["deposit", "PEP deposit"],
+                        ]}
+                        value={roomType}
+                        choose={setRoomType}
                       />
+                      {roomType === "free" ? (
+                        <p className="choice-note">
+                          Play a friend with no stake.
+                        </p>
+                      ) : (
+                        <div className="deposit-info">
+                          <img alt="" src={asset("/pond/pepecoin.png")} />
+                          <div>
+                            <strong>
+                              {wallet
+                                ? "PEP stake · " + rooms.health.chain
+                                : handoff
+                                  ? "PEP wallet server"
+                                  : "Deposits unavailable here"}
+                            </strong>
+                            <p>
+                              {wallet
+                                ? "Agree a stake, invite your opponent and register your payout addresses. Each seat then gets its own deposit address."
+                                : handoff
+                                  ? "Continue to the configured game server to check its network and open a funded room."
+                                  : window.POND_OFFLINE ||
+                                      location.protocol === "file:"
+                                    ? "This offline edition cannot receive PEP. Deposit matches require the wallet-enabled game server."
+                                    : "This host has no connected Pepecoin wallet. Free online games are available. No deposit address has been issued."}
+                            </p>
+                            {!wallet && handoff && (
+                              <a
+                                className="external-room"
+                                href={handoff + "/?mode=deposit"}
+                              >
+                                Open PEP deposit server ↗
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </Group>
                   )}
                   <div className="setup-grid">
@@ -743,15 +975,19 @@ export default function App() {
                       </select>
                     </Group>
                   </div>
-                  {setup === "online" && rooms.health?.stakingAvailable && (
+                  {setup === "online" && roomType === "deposit" && wallet && (
                     <Group label={"Stake per player · " + rooms.health.chain}>
                       <input
-                        placeholder="0 for a free game"
+                        aria-label="PEP stake per player"
+                        placeholder="1 PEP minimum"
                         inputMode="decimal"
                         value={stake}
                         onChange={(e) => setStake(e.target.value)}
                       />
-                      <small>Network fees come from payouts and refunds.</small>
+                      <small>
+                        1 to 10,000,000 PEP per player. Network fees come from
+                        payouts and refunds.
+                      </small>
                     </Group>
                   )}
                   {setup !== "online" || rooms.health?.multiplayer ? (
@@ -759,13 +995,23 @@ export default function App() {
                       <button
                         className="primary full"
                         onClick={launch}
-                        disabled={busy}
+                        disabled={
+                          busy ||
+                          (setup === "online" &&
+                            roomType === "deposit" &&
+                            (!wallet || !amountOkay) &&
+                            !(rooms.session && rooms.state?.status !== "ended"))
+                        }
                       >
                         <Icon name="play" />
                         {setup === "online"
                           ? rooms.session && rooms.state?.status !== "ended"
                             ? "Resume room"
-                            : "Create room"
+                            : roomType === "deposit"
+                              ? wallet
+                                ? "Create PEP room"
+                                : "PEP deposits unavailable"
+                              : "Create free room"
                           : setup === "bot"
                             ? "Play Pond Bot"
                             : "Start local game"}
@@ -814,7 +1060,10 @@ export default function App() {
                   <div className="opponent">
                     <div className="op-icon">
                       {active.mode === "bot" ? (
-                        <img src={asset("/pond/pepecoin.png")} alt="" />
+                        <img
+                          src={asset(opponents[game.level].portrait)}
+                          alt=""
+                        />
                       ) : (
                         <Icon name={online ? "online" : "local"} size={30} />
                       )}
@@ -824,7 +1073,7 @@ export default function App() {
                         {online
                           ? "Friend room"
                           : game.mode === "bot"
-                            ? "Pond Bot"
+                            ? opponents[game.level].name
                             : "Two players"}
                       </strong>
                       <small>
@@ -833,7 +1082,7 @@ export default function App() {
                             ? "Connected"
                             : "Reconnecting…"
                           : game.mode === "bot"
-                            ? levels[game.level] + " difficulty"
+                            ? levels[game.level] + " · Elo: unrated"
                             : "On this device"}
                       </small>
                     </div>
@@ -1050,17 +1299,52 @@ export default function App() {
             ))}
           {modal === "display" && (
             <>
-              <Group label="Board palette">
+              <Group label="Board colours">
+                <div className="palette-grid">
+                  {Object.entries(palettes).map(([id, [name, a, b]]) => (
+                    <button
+                      key={id}
+                      aria-pressed={palette === id}
+                      onClick={() => setPalette(id)}
+                      style={{ "--sw1": a, "--sw2": b }}
+                    >
+                      <i className="swatch" />
+                      {name}
+                    </button>
+                  ))}
+                </div>
+              </Group>
+              <Group label="Board size">
                 <Choices
-                  items={Object.entries({
-                    pond: "Lily pad",
-                    wood: "Walnut",
-                    slate: "Moonlight",
-                  })}
-                  value={palette}
-                  choose={setPalette}
+                  items={[
+                    ["compact", "Compact"],
+                    ["large", "Large"],
+                    ["xl", "Extra large"],
+                  ]}
+                  value={boardSize}
+                  choose={setBoardSize}
                 />
               </Group>
+              <Group label="Piece animation">
+                <select
+                  aria-label="Piece animation speed"
+                  value={motion}
+                  onChange={(e) => setMotion(e.target.value)}
+                >
+                  <option value="off">Off</option>
+                  <option value="quick">Quick · 150 ms</option>
+                  <option value="smooth">Smooth · 280 ms</option>
+                  <option value="slow">Slow · 420 ms</option>
+                </select>
+              </Group>
+              <label className="checkline">
+                <input
+                  type="checkbox"
+                  checked={premove}
+                  onChange={(e) => setPremove(e.target.checked)}
+                />{" "}
+                Allow one premove on my opponent’s turn
+              </label>
               <label>
                 <input
                   type="checkbox"
@@ -1079,6 +1363,17 @@ export default function App() {
                 or move.
               </p>
               <p>
+                Right-drag between squares to draw an arrow, or right-click one
+                square to circle it. Repeat the gesture to remove it. Use Draw
+                and the ink buttons on touchscreens. Escape clears your marks
+                and cancels a premove.
+              </p>
+              <p>
+                During your opponent’s turn, select or drag one of your pieces
+                to queue one move. It plays only if it is legal after the reply.
+                Use Cancel to remove it.
+              </p>
+              <p>
                 Use the lightbulb for a practice hint. Select a move in the
                 sheet to review the board. Online rooms use an invite link and a
                 server clock.
@@ -1088,8 +1383,9 @@ export default function App() {
           {modal === "credits" && (
             <p>
               Frog coin from the Pepecoin Network brand kit. The arena features
-              an original frog chess illustration. Chess pieces by Cburnett.
-              Fonts by the Barlow and DM Sans projects.
+              an original frog chess illustration and three painted opponent
+              portraits. Chess pieces by Cburnett. Fonts by the Barlow and DM
+              Sans projects.
             </p>
           )}
           {modal === "join" && preview && (
@@ -1098,7 +1394,9 @@ export default function App() {
                 {preview.stake
                   ? "Stake per player: " +
                     preview.stake +
-                    " PEP on " + (preview.chain || "the configured chain") + ". Network fees are deducted from payouts or refunds."
+                    " PEP on " +
+                    (preview.chain || "the configured chain") +
+                    ". Network fees are deducted from payouts or refunds."
                   : "This is a free room."}
               </p>
               <button

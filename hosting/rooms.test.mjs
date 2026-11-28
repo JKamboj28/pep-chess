@@ -9,7 +9,7 @@ import { Chess } from 'chess.js';
 const epoch = 1770000000000;
 const schema = readFileSync(new URL('./drizzle/0000_pond_rooms.sql',import.meta.url),'utf8');
 
-function harness() {
+function harness(env={}) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(schema);
   // Real SQLite enforces the same uniqueness and compare-and-set SQL as D1.
@@ -31,7 +31,7 @@ function harness() {
       ...(token ? {authorization:'Bearer '+token} : {}), ...(key ? {'x-request-id':key} : {}),
       ...(data!==undefined ? {'content-type':'application/json'} : {}),...headers
     },body:data===undefined ? undefined : JSON.stringify(data)});
-    const result = await roomApi(request,{DB:binding()},now);
+    const result = await roomApi(request,{DB:binding(),...env},now);
     return {status:result.status,body:await result.json()};
   }
   const create = (options={},extra={}) => api('/api/games',{method:'POST',data:options,...extra});
@@ -175,4 +175,40 @@ test('promotion, en passant, K-side castling, and bare-king flag draw share ches
   syncClock(flag,epoch+300001,true);
   assert.equal(flag.reason,'timeout with insufficient material');
   assert.equal(flag.result,'1/2-1/2');
+});
+
+
+test('an operator can link a clean deposit origin while hosted rooms stay free', async () => {
+  const cfg = {PEP_DEPOSIT_GAME_URL:'https://Deposit.Chesspond.co.nz:443/'};
+  const app = harness(cfg);
+  const room = (await app.create()).body;
+  const health = (await app.api('/health?PEP_DEPOSIT_GAME_URL=https://untrusted.org')).body;
+  assert.equal(health.depositGameUrl, 'https://deposit.chesspond.co.nz');
+  assert.equal(health.stakingAvailable, false);
+  assert.equal(health.multiplayer, true);
+  assert.equal((await app.create({stake:'2'})).status, 400);
+  cfg.PEP_DEPOSIT_GAME_URL = 'https://user:SECRET@deposit.chesspond.co.nz/';
+  const invalid = (await app.api('/api/health')).body;
+  assert.equal(invalid.depositGameUrl, null);
+  assert.equal(JSON.stringify(invalid).includes('SECRET'), false);
+  assert.equal((await app.join(room.gameId)).status, 200);
+  assert.equal((await app.state(room.gameId)).body.gameId, room.gameId);
+  assert.equal((await harness().api('/health?depositGameUrl=https://untrusted.org')).body.depositGameUrl, null);
+});
+
+test('deposit discovery rejects private or ambiguous URLs and credentials', async () => {
+  const values = [
+    'http://deposit.chesspond.co.nz','https://r:pass@pay.pep.co.nz','https://pay.pep.co.nz/?access_token=secret',
+    'https://pay.pep.co.nz/#seat','https://pay.pep.co.nz/api/matches','https://pay.pep.co.nz/..','https://pay.pep.co.nz?',
+    'https://localhost:4000','https://backend.internal','https://service.home.arpa','https://0x7f000001',
+    'https://192.168.1.2','https://169.254.169.254','https://[::1]','https://[::ffff:127.0.0.1]',
+    'https://[fd12::1]','https://[2001:db8::1]','https://127.0.0.1.'
+  ];
+  const cfg = {}, app=harness(cfg);
+  for (const value of values) {
+    cfg.PEP_DEPOSIT_GAME_URL = value;
+    assert.equal((await app.api('/health')).body.depositGameUrl, null, value);
+  }
+  cfg.PEP_DEPOSIT_GAME_URL='https://[2606:4700::1111]:8443';
+  assert.equal((await app.api('/health')).body.depositGameUrl,cfg.PEP_DEPOSIT_GAME_URL);
 });

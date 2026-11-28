@@ -7,6 +7,7 @@ const { createHash, randomBytes } = require("node:crypto");
 const express = require("express");
 const cors = require("cors");
 const { Server } = require("socket.io");
+const depositGameOrigin = require("../hosting/deposit-origin.cjs");
 const { RoomStore } = require("./room-store");
 const { escrowService } = require("./escrow");
 const { seats, other, GameError, admissionToken, issueToken, seatFor, stakeValue, initializeChess, createGame, clockAt, updateClock,
@@ -25,6 +26,7 @@ function createServer(options = {}) {
   const app = express();
   app.disable("x-powered-by");
   const server = http.createServer(app);
+  const depositGameUrl = depositGameOrigin(options.depositGameUrl ?? process.env.PEP_DEPOSIT_GAME_URL);
   const origins = new Set(String(options.origins ?? process.env.PUBLIC_ORIGINS ?? "").split(",").map(x => x.trim()).filter(Boolean));
   function originAllowed(req) {
     const origin = req.headers.origin;
@@ -128,7 +130,7 @@ function createServer(options = {}) {
 
   app.use(["/api", "/health"], (req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
   app.get("/health", route(async (_, res) => {
-    res.json({ ok: true, multiplayer: true, transport: "socket", ...await escrow.health() });
+    res.json({ ok: true, multiplayer: true, transport: "socket", depositGameUrl, ...await escrow.health() });
   }));
   app.post("/api/games", route(async (req, res) => {
     const body = req.body || {};

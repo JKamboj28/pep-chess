@@ -2,6 +2,14 @@
 
 A Pepecoin-themed chess arena. Play the Pond Bot at three strengths, share a board on one device, or create an online room and invite a friend. The board supports dragging, tapping, keyboard moves, promotion choices, legal move markers, color palettes, clocks, move review and PGN export. Completed games and ongoing solo games are saved in the browser.
 
+## Board controls
+
+Use the colour swatch beside **Board settings** to switch among nine palettes. The settings also control board size, piece animation, legal move markers and premoves. **Focus** fits the board to the screen and hides the other panels. Press Escape to leave focus mode.
+
+Right-click a square for a circle and right-drag between two squares for an arrow. Repeat to remove an individual mark. Use **Draw** on touchscreens, select an ink colour, and tap or drag. During a solo or online opponent’s turn, queue one move by tapping or dragging as usual. The game checks it after the reply and discards it if the move is illegal. **Cancel** or Escape clears the premove. Pass-and-play has no premoves.
+
+The three Pond bots are unrated. Their search settings and styles differ, but they have no calibrated human Elo.
+
 ## Play and run
 
 Open **PEP-Chess.html** in a modern browser for the portable edition. The art, fonts, bot and rules are included. It supports solo and pass-and-play. The Node edition adds friend rooms and optional Pepecoin escrow. The hosted Worker edition has persistent free rooms. On a private hosted Site, room invitations only work for people with access to that Site.
@@ -29,6 +37,8 @@ The public game server owns moves, clocks and game results. It calls the private
 4. On the Node game server set the same `PEP_SERVICE_TOKEN` and `PEPCHESS_API_URL=http://127.0.0.1:8001`. Start the game server. Its `/health` reports wallet availability and chain. When the wallet is ready the online setup displays the optional stake. An unavailable wallet leaves free games available.
 5. Back up both SQLite databases and the Core wallet together. Original in-memory rooms aren't reconstructed by this release. Resolve any old funded room against the original wallet and records before replacing a running service. No production wallet, VM, or existing balances are included in this package.
 
+After exporting the HTML, run `node tests/board-ui/interactions.mjs /path/to/PEP-Chess.html` to check drawings, valid and invalid premoves, reduced motion and the deposit selector in the actual bundle.
+
 ## Verification
 
 ```sh
@@ -39,3 +49,10 @@ npm --prefix mp-server test
 In `pep-chess-backend`, install `httpx` into the test environment and run `python -m unittest discover -s tests -v`. Set `PEPECOIND` to the absolute path to a Pepecoin Core executable to include two-node regtest checks. `npm --prefix mp-server run test:regtest` exercises the complete multiplayer-to-wallet path. See the test source for interpreter and binary path overrides. All transaction tests use temporary wallets and isolated test chains.
 
 The single-file edition can be regenerated with `npm run build` followed by `node scripts/offline.mjs /path/to/PEP-Chess.html`. The hosted edition uses `hosting/build.mjs` after the Vite build and a Site manifest with D1 binding `DB`. Art and font credits are in `public/pond/`.
+
+
+## Connect a hosted arena to the PEP deposit edition
+
+Once the Node game server is available at your own public HTTPS origin, set **`PEP_DEPOSIT_GAME_URL`** in the hosted Worker's runtime settings to that origin. Use the public chess frontend, with no path, query, fragment or credentials. Check that its `/health` reports `stakingAvailable: true`, the intended `chain`, stake limits and confirmations. The hosted arena then exposes that origin as `depositGameUrl` in its own `/health`. Leaving it unset keeps the hosted arena's free rooms available.
+
+Players open the deposit edition to create or join a funded room. Their seat and receipts stay with that edition. Signing back into the room with the saved seat returns transaction IDs and fees in `pep.txIds` and `pep.networkFee`, including via authenticated `GET /api/games/:id/pep/status`. Keep the wallet RPC and FastAPI service on their private addresses.

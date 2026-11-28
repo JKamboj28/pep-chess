@@ -196,6 +196,10 @@ test("initial funding holds both clocks, keeps seat escrow private, and automati
   pending = await s.snapshot(guest);
   assert.equal(pending.pep.error, null);
   assert.deepEqual(pending.pep.txIds, ["test-transaction"]);
+  const receipt = await s.call(url + "/pep/status", undefined, guest.token);
+  assert.equal(receipt.status, 200);
+  assert.deepEqual(receipt.data.txIds, ["test-transaction"]);
+  assert.equal(receipt.data.networkFee, 0.01);
   assert.deepEqual(w.resultRequests, ["white","white"]);
   assert.equal(w.transfers, 1);
   assert.equal((await s.call(url + "/pep/result", { token: guest.token, result: "white" })).status, 200);
@@ -298,4 +302,22 @@ test("a retried create or join with the same request ID recovers the same seat; 
   assert.ok(guest.data.token);
   assert.equal(guest.data.token, next.data.token);
   assert.equal((await s.call(join, {}, null, headers)).status, 409);
+});
+
+
+test("the optional operator link does not override the local wallet's health, network or limits", async t => {
+  const w = wallet();
+  const game = await start(t, { serviceToken, fetchImpl:w.fetch, depositGameUrl:"https://play.chesspond.co.nz/" });
+  const health = (await game.call("/health")).data;
+  assert.equal(health.depositGameUrl,"https://play.chesspond.co.nz");
+  assert.equal(health.stakingAvailable,true);
+  assert.equal(health.chain,"regtest");
+  assert.equal(health.confirmations,1);
+  assert.equal(health.minStake,"1");
+  assert.equal(health.maxStake,"10000000");
+  const invalid = await start(t, { depositGameUrl:"https://play.chesspond.co.nz/?token=NEVER-ECHO-THIS" });
+  const unavailable = (await invalid.call("/health")).data;
+  assert.equal(unavailable.depositGameUrl,null);
+  assert.equal(unavailable.stakingAvailable,false);
+  assert.equal(JSON.stringify(unavailable).includes("NEVER-ECHO"),false);
 });

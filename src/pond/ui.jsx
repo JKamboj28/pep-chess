@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 const paths = {
+  draw: "M3 21l4-1L20 7l-3-3L4 17z M14 7l3 3",
   play: "M7 4l13 8-13 8z",
   game: "M4 19h16M6 16h12l-1-7-3 3-2-7-3 7-3-3z",
   bot: "M4 8h16v11H4z M12 5v3 M8 12v2 M16 12v2 M9 17h6",

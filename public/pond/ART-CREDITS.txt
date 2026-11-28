@@ -6,3 +6,5 @@ Brand kit: https://pepecoin.com/pepecoin_brand_kit.zip
 Pepecoin Network: https://pepecoin.com/
 
 arena.webp is a custom AI-assisted illustration made for PEP Chess using the official frog icon as its character reference. It depicts the frog studying a knight at a moonlit pond. This illustration is community game artwork.
+
+bot-easy.webp, bot-medium.webp, and bot-hard.webp are original AI-assisted opponent portraits made for PEP Chess. They depict the community frog as a café player, club tactician, and moonlit grandmaster, using the same brand icon and arena illustration as references.
