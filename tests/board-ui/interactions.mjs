@@ -300,3 +300,49 @@ await check(
     );
   },
 );
+
+await check(
+  "Ordinary moves tap once, en passant captures clack twice, and mute survives further moves",
+  { memory: { game: newGame({ mode: "local" }), armed: true } },
+  async (h) => {
+    const hits = [];
+    h.win.AudioContext = class {
+      state = "suspended";
+      currentTime = 1;
+      resume() { this.state = "running"; return Promise.resolve(); }
+      createOscillator() {
+        return {
+          frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {}, stop() {},
+          start(time) { hits.push(time); },
+        };
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {},
+        };
+      }
+    };
+    assert.ok(h.button("Mute sound"));
+    for (const [from, to] of [["e2", "e4"], ["a7", "a6"], ["e4", "e5"], ["d7", "d5"]]) {
+      await h.tap(from);
+      await h.tap(to);
+    }
+    assert.equal(hits.length, 4);
+    await h.tap("e5");
+    await h.tap("d6");
+    assert.equal(storedMoves(h).at(-1).captured, "p");
+    assert.deepEqual(hits.slice(4), [1, 1.048]);
+    h.button("Mute sound").click();
+    await until(() => h.button("Enable sound"), "mute setting");
+    assert.equal(h.read("boardSound"), false);
+    await h.tap("c7");
+    await h.tap("d6");
+    assert.equal(storedMoves(h).at(-1).captured, "p");
+    assert.equal(hits.length, 6);
+    h.button("Enable sound").click();
+    await until(() => h.button("Mute sound"), "sound restored");
+    assert.equal(hits.length, 6, "unmuting must not replay the last capture");
+  },
+);

@@ -3,7 +3,6 @@ import React, {
   useEffect,
   useMemo,
   useRef,
-  useCallback,
 } from "react";
 import { Chess } from "chess.js";
 import Board from "./pond/Board.jsx";
@@ -15,6 +14,7 @@ import {
   endLocal,
   clockAt,
 } from "./pond/local.js";
+import { playBoardSound } from "./pond/sound.js";
 import Bot from "./pond/bot.worker.js?worker&inline";
 import { useRooms } from "./pond/rooms.js";
 import { Icon, IconButton, Modal } from "./pond/ui.jsx";
@@ -209,7 +209,7 @@ export default function App() {
     [message, setMessage] = useState(""),
     [hint, setHint] = useState(null),
     [busy, setBusy] = useState(false);
-  const [sound, setSound] = useState(() => read("sound", false)),
+  const [sound, setSound] = useState(() => read("boardSound", true)),
     [targets, setTargets] = useState(() => read("targets", true)),
     [palette, setPalette] = useState(() => read("palette", "pond"));
   const [archive, setArchive] = useState(() => read("archive", [])),
@@ -292,31 +292,14 @@ export default function App() {
         : opponents[game.level].name
       : side(c) + " player";
   }
-  const soundMove = useCallback(() => {
-    try {
-      if (!sound) return;
-      const a = ctx.current;
-      if (!a || a.state !== "running") return;
-      const osc = a.createOscillator(),
-        gain = a.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(540, a.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(230, a.currentTime + 0.065);
-      gain.gain.setValueAtTime(0.07, a.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, a.currentTime + 0.07);
-      osc.connect(gain).connect(a.destination);
-      osc.start();
-      osc.stop(a.currentTime + 0.07);
-    } catch {
-      /* This optional browser feature is unavailable. */
-    }
-  }, [sound]);
+  const lastAudioPosition = useRef(null);
   function unlock() {
     try {
-      if (!ctx.current && window.AudioContext) ctx.current = new AudioContext();
-      ctx.current?.resume().catch(() => {});
+      const Context = window.AudioContext || window.webkitAudioContext;
+      if (!ctx.current && Context) ctx.current = new Context();
+      if (ctx.current?.state === "suspended") ctx.current.resume().catch(() => {});
     } catch {
-      /* This optional browser feature is unavailable. */
+      /* Play remains available when the browser blocks audio. */
     }
   }
   useEffect(() => {
@@ -332,10 +315,9 @@ export default function App() {
     save("armed", armed);
   }, [game, armed]);
   useEffect(() => {
-    save("sound", sound);
     save("targets", targets);
     save("palette", palette);
-  }, [sound, targets, palette]);
+  }, [targets, palette]);
   useEffect(() => {
     setHint(null);
     hintWorker.current?.terminate();
@@ -431,8 +413,15 @@ export default function App() {
     if (rooms.error) setMessage(rooms.error);
   }, [rooms.error]);
   useEffect(() => {
-    soundMove();
-  }, [moves.length, soundMove]);
+    const previous = lastAudioPosition.current;
+    lastAudioPosition.current = { id: active.id, ply: moves.length };
+    if (
+      !sound || !live || !previous ||
+      previous.id !== active.id || moves.length !== previous.ply + 1
+    ) return;
+    const move = moves[moves.length - 1];
+    playBoardSound(ctx.current, Boolean(move.captured || move.san?.includes("x")));
+  }, [active.id, moves, sound, live]);
   function pick(n) {
     setReview(n >= moves.length ? null : Math.max(0, n));
   }
@@ -445,7 +434,7 @@ export default function App() {
   }
   function move(m) {
     if (!canMove) return;
-    unlock();
+    if (sound) unlock();
     setReview(null);
     if (online) {
       act("move", m);
@@ -456,7 +445,7 @@ export default function App() {
     setGame((g) => moveLocal(g, m, Date.now()));
   }
   function start() {
-    unlock();
+    if (sound) unlock();
     const [mins, inc] = times[time];
     const c = color === "random" ? (Math.random() < 0.5 ? "w" : "b") : color;
     setGame(
@@ -612,6 +601,9 @@ export default function App() {
   }
   return (
     <div
+      onPointerDownCapture={sound ? unlock : undefined}
+      onKeyDownCapture={sound ? unlock : undefined}
+      onClickCapture={sound ? unlock : undefined}
       className={
         "app theme-" +
         palette +
@@ -653,7 +645,8 @@ export default function App() {
               icon={sound ? "volume" : "mute"}
               label={sound ? "Mute sound" : "Enable sound"}
               onClick={() => {
-                unlock();
+                if (!sound) unlock();
+                save("boardSound", !sound);
                 setSound(!sound);
               }}
             />
