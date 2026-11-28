@@ -1,5 +1,7 @@
-// PM2 processes for PEP Chess. Keeps the historical names so an existing
-// deployment is replaced in place. The tipbot and pepecoind are not managed here.
+// PM2 processes for PEP Chess. Older deployments used other names (pepchess-web,
+// pepchess-frontend, mp-server, pep-backend) on the same ports: stop those before
+// the first install (DEPLOY.md section 3). The tipbot and pepecoind are not
+// managed here.
 //   pm2 startOrReload deploy/ecosystem.config.cjs && pm2 save
 const path = require("node:path");
 const root = path.resolve(__dirname, "..");

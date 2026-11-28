@@ -6,16 +6,16 @@ server=1
 # RPC only on loopback; authenticated by the .cookie file in the datadir.
 rpcbind=127.0.0.1
 rpcallowip=127.0.0.1
-# No inbound peers needed. Different ports from the tipbot node (33873/33874).
+# No inbound peers needed. Different ports from the tipbot node.
 listen=0
-# Test network first. For mainnet, remove testnet=1 and use the [main] ports.
+# Test network first.
 testnet=1
-[test]
+# Ports are top-level on purpose: Pepecoin Core 1.0.x (Dogecoin 1.14 based)
+# silently ignores [test]/[main] sections, so ports placed there never apply.
+# Testnet:  rpcport=44883  port=44884
+# Mainnet:  remove testnet=1, then set rpcport=33883 and port=33884
 rpcport=44883
 port=44884
-[main]
-rpcport=33883
-port=33884
 # Small footprint for a 2 GB VPS that also runs the tipbot node.
 dbcache=64
 maxmempool=50

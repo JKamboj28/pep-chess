@@ -7,6 +7,7 @@
 #   - the PM2 processes pepchess-mp and pepchess-api
 # It never touches pepecoind, any wallet, or the Telegram tipbot.
 #
+# From a checkout of the branch (e.g. the DEPLOY.md section 1 clone):
 #   APP_DIR=/opt/pep-chess BRANCH=claude/lichess-grade-pond bash deploy/install.sh
 set -euo pipefail
 APP_DIR=${APP_DIR:-/opt/pep-chess}
@@ -24,6 +25,24 @@ node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(
 command -v python3 >/dev/null || die "python3 is required."
 python3 -c 'import sys; sys.exit(0 if sys.version_info>=(3,10) else 1)' || die "Python 3.10+ is required."
 command -v pm2 >/dev/null || die "pm2 is required (npm i -g pm2)."
+
+# Ports 4000 and 8001 must be free or already held by our own PM2 apps. Older
+# deployments ran under other PM2 names (pepchess-web, pepchess-frontend,
+# mp-server, pep-backend); a leftover on either port would make the new app
+# crash-loop after the build. Checked before anything is changed.
+port_free_or_ours() { # $1 port, $2 PM2 app allowed to hold it
+  local pids ours
+  [ -n "$(ss -Hlnt "sport = :$1" 2>/dev/null)" ] || return 0
+  pids=$(ss -Hlntp "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)
+  ours=$(pm2 pid "$2" 2>/dev/null | tr -d '[:space:]' || true)
+  [ -n "$pids" ] && [ -n "$ours" ] && [ "$pids" = "$ours" ]
+}
+for pp in 4000:pepchess-mp 8001:pepchess-api; do
+  port_free_or_ours "${pp%%:*}" "${pp#*:}" || {
+    ss -Hlntp "sport = :${pp%%:*}" 2>/dev/null || true
+    die "Port ${pp%%:*} is held by something other than ${pp#*:}. Stop the older PEP Chess processes first (DEPLOY.md section 3); nothing was changed."
+  }
+done
 
 say "Checkout $BRANCH in $APP_DIR"
 if [ -d "$APP_DIR/.git" ]; then
@@ -69,13 +88,14 @@ pm2 startOrReload deploy/ecosystem.config.cjs
 pm2 save
 
 say "Health"
+healthy=
 for i in $(seq 1 20); do
-  if curl -fsS -m 3 http://127.0.0.1:4000/health; then echo; break; fi
+  if out=$(curl -fs -m 3 http://127.0.0.1:4000/health); then echo "Game server: $out"; healthy=1; break; fi
   sleep 1
 done
-echo
+[ -n "$healthy" ] || echo "Game server did not answer on 127.0.0.1:4000 within 20 s: see 'pm2 logs pepchess-mp'."
 echo "Escrow service: $(curl -s -m 3 http://127.0.0.1:8001/health || echo 'not answering')"
 echo
-echo "Next: point nginx at 127.0.0.1:4000 (deploy/nginx-pepchess.conf). If an older"
-echo "'pepchess-web' process still serves port 3000, stop it once nginx uses 4000:"
-echo "  pm2 delete pepchess-web && pm2 save"
+echo "Next: put nginx in front of 127.0.0.1:4000 (DEPLOY.md section 3). Once the new"
+echo "apps work, delete any older PEP Chess PM2 apps and save the list, e.g.:"
+echo "  pm2 delete pepchess-web pepchess-frontend mp-server pep-backend; pm2 save"
