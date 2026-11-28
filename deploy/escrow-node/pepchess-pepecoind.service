@@ -1,0 +1,21 @@
+# /etc/systemd/system/pepchess-pepecoind.service — dedicated escrow node.
+# Adjust User and the pepecoind path (see `command -v pepecoind`).
+[Unit]
+Description=Pepecoin Core node for PEP Chess escrow (dedicated wallet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=CHANGE_ME
+Group=CHANGE_ME
+ExecStart=/usr/local/bin/pepecoind -datadir=/var/lib/pepchess-node -conf=/var/lib/pepchess-node/pepecoin.conf -printtoconsole=0
+ExecStop=/usr/local/bin/pepecoin-cli -datadir=/var/lib/pepchess-node -conf=/var/lib/pepchess-node/pepecoin.conf stop
+Restart=on-failure
+TimeoutStopSec=120
+UMask=0077
+MemoryMax=900M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

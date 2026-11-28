@@ -1,0 +1,22 @@
+# /var/lib/pepchess-node/pepecoin.conf — a SECOND, dedicated Pepecoin Core node
+# whose wallet only ever holds PEP Chess escrow. It runs beside the tipbot's
+# node with its own data directory and ports, so neither can spend the
+# other's coins.
+server=1
+# RPC only on loopback; authenticated by the .cookie file in the datadir.
+rpcbind=127.0.0.1
+rpcallowip=127.0.0.1
+# No inbound peers needed. Different ports from the tipbot node (33873/33874).
+listen=0
+# Test network first. For mainnet, remove testnet=1 and use the [main] ports.
+testnet=1
+[test]
+rpcport=44883
+port=44884
+[main]
+rpcport=33883
+port=33884
+# Small footprint for a 2 GB VPS that also runs the tipbot node.
+dbcache=64
+maxmempool=50
+maxconnections=12
