@@ -50,6 +50,12 @@ def initialize():
     with sqlite3.connect(path, timeout=30) as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
+        columns = {r[1] for r in db.execute("PRAGMA table_info(matches)")}
+        # Platform fee terms are frozen per match when it is created.
+        if "fee_bps" not in columns:
+            db.execute("ALTER TABLE matches ADD COLUMN fee_bps INTEGER NOT NULL DEFAULT 0")
+        if "fee_address" not in columns:
+            db.execute("ALTER TABLE matches ADD COLUMN fee_address TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager
@@ -88,22 +94,25 @@ def create(external, stake, white, black):
                 raise MatchError(409, "The room already has different escrow terms.")
             return existing["id"]
         chain = wallet.check_wallet() if stake else None
+        fee_bps, fee_address = wallet.platform_fee() if stake else (0, "")
+        if fee_bps and not wallet.external_address(fee_address):
+            raise WalletError("PEP_PLATFORM_FEE_ADDRESS is not an external address on this network.")
         seats = {}
         for side in wallet.SIDES:
             address = addresses[side]
-            if stake:
-                info = wallet.pep_rpc("validateaddress", [address])
-                if not info.get("isvalid") or info.get("ismine") or info.get("iswatchonly"):
-                    raise MatchError(422, f"Enter an external {chain} payout address for {side}.")
+            if stake and not wallet.external_address(address):
+                raise MatchError(422, f"{side.title()}'s payout address is not a valid external {chain} address.")
+            if stake and fee_address and address == fee_address:
+                raise MatchError(422, f"{side.title()}'s payout address cannot be the platform fee address.")
             seats[side] = {"payout": address, "deposit": "", "reserve": ""}
         match_id = uuid.uuid4().hex
         if stake:
             for side in wallet.SIDES:
                 for field in ("deposit", "reserve"):
                     seats[side][field] = wallet.pep_rpc("getnewaddress", [f"pepchess:{match_id}:{side}:{field}"])
-        db.execute("""INSERT INTO matches(id,external_id,chain,stake,seats,status)
-                      VALUES (?,?,?,?,?,?)""", (match_id, external, chain, stake,
-                   json.dumps(seats), "waiting_for_deposits" if stake else "ready_to_play"))
+        db.execute("""INSERT INTO matches(id,external_id,chain,stake,seats,status,fee_bps,fee_address)
+                      VALUES (?,?,?,?,?,?,?,?)""", (match_id, external, chain, stake,
+                   json.dumps(seats), "waiting_for_deposits" if stake else "ready_to_play", fee_bps, fee_address))
         return match_id
 
 
@@ -126,6 +135,14 @@ def request_result(match_id, requested):
                 raise MatchError(409, "Both deposits must be confirmed before settlement.")
         status = "aborting" if requested == "aborted" else "settling"
         db.execute("UPDATE matches SET status=?,result=? WHERE id=?", (status, requested, match_id))
+
+
+def platform_cut(row):
+    """The frozen platform fee for a decisive result, in ribbits.
+
+    It is waived when smaller than a separately payable output (0.1 PEP)."""
+    cut = (2 * row["stake"] * (row["fee_bps"] or 0)) // 10000
+    return cut if row["fee_address"] and cut >= wallet.MIN_REFUND else 0
 
 
 def by_address(outputs):
@@ -224,15 +241,20 @@ def tx_step(match_id):
                 return False
             result = row["result"]
             extras = {s: held[s]-stake for s in wallet.SIDES}
+            platform, fee_out = 0, {}
             if result == "draw":
                 outputs = by_address((seats[s]["payout"], held[s]) for s in wallet.SIDES)
             else:
                 loser = "black" if result == "white" else "white"
-                outputs = by_address([(seats[result]["payout"], 2*stake+extras[result]),
-                                      (seats[loser]["payout"], extras[loser])])
+                platform = platform_cut(row)
+                fee_out = {row["fee_address"]: platform} if platform else {}
+                outputs = by_address([(seats[result]["payout"], 2*stake+extras[result]-platform),
+                                      (seats[loser]["payout"], extras[loser]), *fee_out.items()])
             inputs = coins["white"] + coins["black"]
+            # The network fee comes from the players' outputs, never the platform's.
+            payers = set(outputs) - set(fee_out)
             try:
-                prepared = wallet.prepare(inputs, outputs, set(outputs))
+                prepared = wallet.prepare(inputs, outputs, payers)
             except WalletError as exc:
                 # Some genuine surpluses cannot make a standard separate on-chain
                 # output. Apply those ribbits to the fee without blocking the prize.
@@ -247,7 +269,7 @@ def tx_step(match_id):
                     if not too_small(dust_error) or extras[loser] >= wallet.MIN_REFUND:
                         raise
                     prepared = wallet.prepare(
-                        inputs, {winner: sum(held.values())-extras[loser]},
+                        inputs, {winner: sum(held.values())-extras[loser]-platform, **fee_out},
                         {winner}, fee_contribution=extras[loser])
             add_payment(db, row, "result", inputs, prepared, extras)
             return True
@@ -303,7 +325,25 @@ def view(match_id):
                 under.append(f"{side.title()} needs {wallet.coins(row['stake']-total)} more PEP.")
         result["networkFeeExact"] = result["networkFee"]
         result["underDepositMessage"] = " ".join(under)
+        result["platformFeeBps"] = row["fee_bps"] or 0
+        result["platformFee"] = wallet.coins(sum(
+            json.loads(p["outputs"]).get(row["fee_address"], 0) for p in payments
+            if p["kind"] == "result" and row["fee_address"]))
         return result
+
+
+def pending(match_id):
+    """Unconfirmed amounts per seat, for display only (never used to pay)."""
+    with database() as db:
+        row = match(db, match_id)
+    if not row["stake"] or row["result"]:
+        return {}
+    seats = json.loads(row["seats"])
+    out = {}
+    for side in wallet.SIDES:
+        seen = wallet.seen_total(seats[side]["deposit"])
+        out[side + "Pending"] = float(wallet.coins(max(0, seen - row[f"{side}_total"])))
+    return out
 
 
 def due_ids():

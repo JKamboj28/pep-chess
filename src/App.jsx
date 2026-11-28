@@ -7,11 +7,12 @@ import { engine, LEVELS, levelInfo, normalizeLevel, uciToMove } from "./pond/eng
 import FallbackBot from "./pond/bot.worker.js?worker&inline";
 import { useRooms } from "./pond/rooms.js";
 import { Icon, IconButton, Modal } from "./pond/ui.jsx";
-import { asset, read, save, download } from "./pond/util.js";
+import { asset, read, save, download, fmtPep } from "./pond/util.js";
 import { useSettings, ANIMATIONS } from "./pond/settings.js";
 import { BOARDS, PIECE_SETS, themeCss } from "./pond/themes.js";
-import { Clock, PlayerLine, MoveList, emergencyMs } from "./pond/table.jsx";
-import PepPanel, { fmtPep } from "./pond/PepPanel.jsx";
+import { Clock, PlayerLine, MoveList } from "./pond/table.jsx";
+import { emergencyMs } from "./pond/clock.js";
+import PepPanel from "./pond/PepPanel.jsx";
 import "@lichess-org/chessground/assets/chessground.base.css";
 import "./App.css";
 
@@ -90,7 +91,7 @@ export default function App() {
   });
   const [dialog, setDialog] = useState(() => (inviteParam() ? "join" : ""));
   const [message, setMessage] = useState("");
-  const [archive, setArchive] = useState(() => read("archive", []));
+
   const [reviewGame, setReviewGame] = useState(null);
 
   useEffect(() => sound.configure({ set: settings.soundSet, volume: settings.volume }), [settings.soundSet, settings.volume]);
@@ -101,9 +102,15 @@ export default function App() {
     const t = setTimeout(() => setMessage(""), 4500);
     return () => clearTimeout(t);
   }, [message]);
+  // Game-server errors are shown until dismissed or for a few seconds.
+  const [seenError, setSeenError] = useState("");
+  const serverError = rooms.error && rooms.error !== seenError ? rooms.error : "";
   useEffect(() => {
-    if (rooms.error) setMessage(rooms.error);
-  }, [rooms.error]);
+    if (!serverError) return;
+    const t = setTimeout(() => setSeenError(serverError), 4500);
+    return () => clearTimeout(t);
+  }, [serverError]);
+  const toast = message || serverError;
 
   const css = useMemo(() => themeCss(settings.board, settings.pieces, asset), [settings.board, settings.pieces]);
   const online = mode === "online" && Boolean(rooms.session && rooms.state);
@@ -154,13 +161,15 @@ export default function App() {
 
   // Archive finished games (local and online).
   const activeForArchive = online ? rooms.state : game;
+  // Finished games are written to this browser's archive (localStorage).
   useEffect(() => {
     const g = activeForArchive;
     if (!g || g.status !== "ended") return;
     const id = online ? rooms.state.gameId : g.id;
     if (!id) return;
-    setArchive((old) => {
-      if (old.some((x) => x.id === id)) return old;
+    {
+      const old = read("archive", []);
+      if (old.some((x) => x.id === id)) return;
       const entry = {
         id,
         when: Date.now(),
@@ -173,12 +182,11 @@ export default function App() {
         reason: g.reason,
         stake: g.pep?.stake || null,
       };
-      const next = [entry, ...old].slice(0, 60);
-      save("archive", next);
-      return next;
-    });
+      save("archive", [entry, ...old].slice(0, 60));
+    }
   }, [activeForArchive?.status, activeForArchive?.result]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const archive = read("archive", []);
   const inGame = screen === "game" && (reviewGame || (mode === "online" ? onlineSession : game));
 
   return (
@@ -207,7 +215,7 @@ export default function App() {
                   setScreen("game");
                 }}
               >
-                Current game
+                <span className="wide-only">Current </span>game
               </button>
             )}
             <button onClick={() => setDialog("archive")}>Archive</button>
@@ -278,10 +286,10 @@ export default function App() {
         </span>
       </footer>
 
-      {message && (
+      {toast && (
         <div className="toast" role="status">
-          {message}
-          <IconButton icon="x" label="Dismiss" onClick={() => setMessage("")} />
+          {toast}
+          <IconButton icon="x" label="Dismiss" onClick={() => { setMessage(""); setSeenError(rooms.error); }} />
         </div>
       )}
 
@@ -936,10 +944,9 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
   const [review, setReview] = useState(null);
   const [flip, setFlip] = useState(false);
   const [confirm, setConfirm] = useState("");
-  const [hint, setHint] = useState(null);
-  const [thinking, setThinking] = useState(false);
+  const [hintFor, setHintFor] = useState(null); // { fen, move }
   const [now, setNow] = useState(Date.now);
-  const [showEnd, setShowEnd] = useState(true);
+  const [endDismissed, setEndDismissed] = useState(null);
   const boardRef = useRef(null);
   const ply = review === null ? game.moves.length : Math.min(review, game.moves.length);
   const live = ply === game.moves.length;
@@ -948,8 +955,14 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
   const bot = game.mode === "bot";
   const player = bot ? game.color : game.turn;
   const orientation = bot ? (flip ? otherColor(game.color) : game.color) : flip ? otherColor(game.color) : game.color;
-  const canMove = live && playing && (!bot || game.turn === game.color) && !thinking;
+  // The bot is "thinking" whenever it is its turn in a live game.
+  const thinking = bot && playing && game.turn !== game.color;
+  const canMove = live && playing && (!bot || game.turn === game.color);
   const info = bot ? levelInfo(game.level) : null;
+  const hint = hintFor && hintFor.fen === game.fen ? hintFor.move : null;
+  const endKey = game.id + ":" + game.status;
+  const showEnd = endDismissed !== endKey;
+  const setShowEnd = (v) => setEndDismissed(v ? null : endKey);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -959,8 +972,6 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
     }, 100);
     return () => clearInterval(t);
   }, [setGame]);
-  useEffect(() => setShowEnd(true), [game.id, game.status]);
-  useEffect(() => setHint(null), [game.fen]);
 
   // The bot's reply.
   useEffect(() => {
@@ -968,7 +979,6 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
     const controller = new AbortController();
     const position = game.fen;
     const started = Date.now();
-    setThinking(true);
     let timer;
     const apply = (move) => {
       if (!move || controller.signal.aborted) return;
@@ -977,7 +987,6 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
       const minDelay = game.timeMs && game.timeMs <= 120000 ? 250 : 450 + Math.random() * 300;
       timer = setTimeout(() => {
         setGame((g) => (g && g.fen === position && g.id === game.id ? moveLocal(g, move, Date.now()) : g));
-        setThinking(false);
       }, Math.max(0, minDelay - (Date.now() - started)));
     };
     engine()
@@ -1003,7 +1012,6 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
     return () => {
       controller.abort();
       clearTimeout(timer);
-      setThinking(false);
     };
   }, [bot, playing, game.fen, game.turn, game.color, game.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1035,7 +1043,7 @@ function LocalGame({ game, setGame, settings, setSettings, setMessage, onRematch
       .then((r) => {
         const m = r && uciToMove(game.fen, r.uci);
         if (m) {
-          setHint(m);
+          setHintFor({ fen: game.fen, move: m });
           setMessage("Hint: " + m.from + " → " + m.to);
         }
       })
@@ -1190,12 +1198,13 @@ function OnlineRoom({ rooms, settings, setSettings, setMessage, copy, onLeave, o
   const [confirm, setConfirm] = useState("");
   const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState(false);
-  const [showEnd, setShowEnd] = useState(true);
+  const [endDismissed, setEndDismissed] = useState(null);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 100);
     return () => clearInterval(t);
   }, []);
-  useEffect(() => setShowEnd(true), [s?.status]);
+  const showEnd = endDismissed !== s.gameId + ":" + s.status;
+  const setShowEnd = (v) => setEndDismissed(v ? null : s.gameId + ":" + s.status);
   const moves = s?.moves || [];
   const ply = review === null ? moves.length : Math.min(review, moves.length);
   const live = ply === moves.length;
@@ -1412,7 +1421,7 @@ function OnlineRoom({ rooms, settings, setSettings, setMessage, copy, onLeave, o
               <small>{tcLabel(clock.initialMs, clock.incrementMs)} · {pep ? "Pot " + fmtPep(Number(pep.stake) * 2) + " PEP" : "Free"}</small>
             </div>
           </div>
-          {pep && <PepPanel pep={s.pep} seat={seat} gameStatus={s.status} busy={busy} onCopy={copy} onSetAddress={(address) => act("set_pep_info", { address })} />}
+          {pep && <PepPanel pep={s.pep} seat={seat} gameStatus={s.status} result={s.result} busy={busy} onCopy={copy} onSetAddress={(address) => act("set_pep_info", { address })} />}
         </div>
       }
     />

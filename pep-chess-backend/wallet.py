@@ -1,5 +1,6 @@
 """Spend only confirmed outputs assigned to this room. Values are integer ribbits."""
 import os
+import time
 from decimal import Decimal
 
 from rpc import WalletError, pep_rpc
@@ -34,8 +35,64 @@ def confirmations():
     return max(1, int(os.getenv("PEP_CONFIRMATIONS", "1")))
 
 
+STAKE_STEP = UNIT // 100  # stakes use at most two decimal places
+LABEL_PREFIX = "pepchess:"
+
+
+def stake_limits():
+    """Operator-configurable stake range, inside the absolute bounds."""
+    try:
+        low = units(os.getenv("PEP_MIN_STAKE", "1"))
+        high = units(os.getenv("PEP_MAX_STAKE", "10000000"))
+    except ValueError as exc:
+        raise WalletError("Invalid PEP_MIN_STAKE or PEP_MAX_STAKE.") from exc
+    if not (STAKE_STEP <= low <= high <= MAX_STAKE) or low % STAKE_STEP or high % STAKE_STEP:
+        raise WalletError("Invalid PEP_MIN_STAKE or PEP_MAX_STAKE.")
+    return low, high
+
+
+def platform_fee():
+    """(basis points, address). Charged only on decisive results; 0 by default."""
+    raw = os.getenv("PEP_PLATFORM_FEE_BPS", "0").strip() or "0"
+    if not raw.isdigit() or int(raw) > 1000:
+        raise WalletError("PEP_PLATFORM_FEE_BPS must be a whole number from 0 to 1000 (10%).")
+    bps = int(raw)
+    address = os.getenv("PEP_PLATFORM_FEE_ADDRESS", "").strip()
+    if bps and not address:
+        raise WalletError("Set PEP_PLATFORM_FEE_ADDRESS to collect a platform fee.")
+    return bps, (address if bps else "")
+
+
+_dedicated = {"checked": 0.0}
+
+
+def dedicated_wallet():
+    """Refuse to operate on a wallet that also holds non-escrow coins.
+
+    Pepecoin Core (like Dogecoin 1.14) has a single wallet per node and its
+    coin selection is wallet-wide. If a tipbot or a person also spends from
+    this wallet, Core may spend players' deposits. Every coin the escrow
+    creates or receives sits on a "pepchess:" labelled address, so anything
+    else means the wallet is shared.
+    """
+    if os.getenv("PEP_ALLOW_SHARED_WALLET") == "i-understand-deposits-can-be-spent-by-other-software":
+        return
+    now = time.monotonic()
+    if now - _dedicated["checked"] < 60:
+        return
+    foreign = [u for u in pep_rpc("listunspent", [0, 9999999])
+               if not str(u.get("account", u.get("label", ""))).startswith(LABEL_PREFIX)]
+    if foreign:
+        _dedicated["checked"] = 0.0
+        raise WalletError("The escrow wallet holds coins that are not PEP Chess escrow (for example tipbot "
+                          "funds). Use a dedicated Pepecoin Core wallet for PEP Chess.")
+    _dedicated["checked"] = now
+
+
 def check_wallet():
     chain = os.getenv("PEP_CHAIN", "regtest")
+    if chain == "main" and os.getenv("PEP_ENABLE_MAINNET") != "yes":
+        raise WalletError("Mainnet staking is switched off. Set PEP_ENABLE_MAINNET=yes once it has been tested.")
     info = pep_rpc("getblockchaininfo")
     if chain not in GENESIS or info.get("chain") != chain or pep_rpc("getblockhash", [0]) != GENESIS[chain]:
         raise WalletError("The wallet is on a different Pepecoin network.")
@@ -43,11 +100,23 @@ def check_wallet():
         raise WalletError("The wallet is still synchronising.")
     if not pep_rpc("getwalletinfo").get("unlocked_until", 1):
         raise WalletError("The escrow wallet is locked.")
+    dedicated_wallet()
     return chain
 
 
 def deposit_total(address):
     return units(pep_rpc("getreceivedbyaddress", [address, confirmations()]))
+
+
+def seen_total(address):
+    """Everything sent to the address, including unconfirmed payments."""
+    return units(pep_rpc("getreceivedbyaddress", [address, 0]))
+
+
+def external_address(address):
+    """True when the address is valid on this chain and not owned by this wallet."""
+    info = pep_rpc("validateaddress", [address])
+    return bool(info.get("isvalid")) and not info.get("ismine") and not info.get("iswatchonly")
 
 
 def spendable(addresses):

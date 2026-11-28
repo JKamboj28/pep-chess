@@ -6,36 +6,10 @@
 import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, forwardRef } from "react";
 import { Chessground } from "@lichess-org/chessground";
 import { Chess } from "chess.js";
+import { destsFor, normaliseCastle } from "./chess-utils.js";
 
 const ROLE = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 const COLOR = { w: "white", b: "black" };
-
-// Legal destinations for chessground, including Lichess's "king onto rook"
-// castling squares.
-export function destsFor(fen) {
-  const c = new Chess(fen);
-  const dests = new Map();
-  for (const m of c.moves({ verbose: true })) {
-    if (!dests.has(m.from)) dests.set(m.from, []);
-    dests.get(m.from).push(m.to);
-    if (m.flags.includes("k") || m.flags.includes("q")) {
-      const rook = (m.flags.includes("k") ? "h" : "a") + m.from[1];
-      dests.get(m.from).push(rook);
-    }
-  }
-  return dests;
-}
-
-// Map a king-onto-rook drop back to the chess.js castling move.
-export function normaliseCastle(fen, from, to) {
-  const c = new Chess(fen);
-  const piece = c.get(from);
-  const target = c.get(to);
-  if (piece?.type === "k" && target?.type === "r" && target.color === piece.color) {
-    return { from, to: (to[0] === "h" ? "g" : "c") + from[1] };
-  }
-  return { from, to };
-}
 
 const Board = forwardRef(function Board(
   {
@@ -59,7 +33,9 @@ const Board = forwardRef(function Board(
   const cg = useRef(null);
   const [promotion, setPromotion] = useState(null);
   const latest = useRef({});
-  latest.current = { fen, onMove, onPremove, autoQueen, canMove };
+  useLayoutEffect(() => {
+    latest.current = { fen, onMove, onPremove, autoQueen, canMove };
+  });
 
   function finishMove(from, to, meta) {
     const { fen: position, onMove: send, autoQueen: aq } = latest.current;
@@ -72,7 +48,7 @@ const Board = forwardRef(function Board(
         send?.({ ...move, promotion: "q" });
         return;
       }
-      setPromotion({ ...move, color: piece.color });
+      setPromotion({ ...move, color: piece.color, fen: position });
       return;
     }
     send?.(move);
@@ -148,8 +124,6 @@ const Board = forwardRef(function Board(
     cg.current?.setAutoShapes(hint ? [{ orig: hint.from, dest: hint.to, brush: "paleBlue" }] : []);
   }, [hint?.from, hint?.to]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Cancel a pending promotion if the position moves on.
-  useEffect(() => setPromotion(null), [fen]);
 
   useImperativeHandle(ref, () => ({
     cancelPremove: () => cg.current?.cancelPremove(),
@@ -167,7 +141,8 @@ const Board = forwardRef(function Board(
   return (
     <div className="cg-wrap-outer">
       <div ref={el} className="cg-wrap" />
-      {promotion && (
+      {/* A pending promotion is dropped if the position moves on. */}
+      {promotion && promotion.fen === fen && (
         <PromotionChoice
           square={promotion.to}
           color={promotion.color}

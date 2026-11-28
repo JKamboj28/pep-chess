@@ -150,13 +150,13 @@ class Regtest(unittest.TestCase):
         self.assertEqual(res.status_code,422)
 
     def test_concurrent_result_after_lost_ack_pays_winner_once(self):
-        url,game,addresses=self.create("5.12345678")
+        url,game,addresses=self.create("5.12")
         self.deposit(game,"white","2.00000001")
         self.mine()
-        self.assertIn("3.12345677", self.response(self.client.get(url))["underDepositMessage"])
+        self.assertIn("3.11999999", self.response(self.client.get(url))["underDepositMessage"])
         self.assertEqual(self.client.post(url+"/result",json={"result":"white"}).status_code,409)
-        self.deposit(game,"white","3.12345677")
-        self.deposit(game,"black","5.12345678")
+        self.deposit(game,"white","3.11999999")
+        self.deposit(game,"black","5.12")
         self.assertEqual(self.response(self.client.get(url))["confirmedDeposits"],0)
         self.mine()
         self.assertEqual(self.response(self.client.get(url))["status"],"ready_to_play")
@@ -178,7 +178,7 @@ class Regtest(unittest.TestCase):
         self.assertEqual(state["status"],"settled")
         self.mine()
         self.assertEqual(self.player.call("getreceivedbyaddress",addresses["white"],1),
-                         Decimal("10.24691356")-Decimal(state["networkFee"]))
+                         Decimal("10.24")-Decimal(state["networkFee"]))
         self.assertEqual(self.player.call("getreceivedbyaddress",addresses["black"],1),0)
         self.assertEqual(self.client.post(url+"/abort").status_code,409)
 
@@ -233,6 +233,57 @@ class Regtest(unittest.TestCase):
                          Decimal("2")-Decimal(state["networkFee"]))
         again=self.response(self.client.post(url+"/abort"))
         self.assertEqual(again["txIds"],state["txIds"])
+
+    def test_platform_fee_on_wins_only_and_frozen_per_match(self):
+        fee_address=self.player.call("getnewaddress")
+        with patch.dict(os.environ,PEP_PLATFORM_FEE_BPS="200",PEP_PLATFORM_FEE_ADDRESS=fee_address):
+            self.assertEqual(self.client.get("/health").json()["platformFeeBps"],200)
+            url,game,addresses=self.create("10")
+            durl,dgame,daddresses=self.create("10")
+        # The environment no longer has a fee; the matches keep theirs.
+        for g in (game,dgame):
+            self.deposit(g,"white","10")
+            self.deposit(g,"black","10")
+        self.mine()
+        win=self.response(self.client.post(url+"/result",json={"result":"black"}))
+        draw=self.response(self.client.post(durl+"/result",json={"result":"draw"}))
+        self.assertEqual((win["status"],draw["status"]),("settled","settled"))
+        self.assertEqual((win["platformFeeBps"],win["platformFee"]),(200,"0.4"))
+        self.assertEqual(draw["platformFee"],"0")
+        self.mine()
+        self.assertEqual(self.player.call("getreceivedbyaddress",fee_address,1),Decimal("0.4"))
+        self.assertEqual(self.player.call("getreceivedbyaddress",addresses["black"],1),
+                         Decimal("19.6")-Decimal(win["networkFee"]))
+        self.assertEqual(self.player.call("getreceivedbyaddress",addresses["white"],1),0)
+        total=sum(self.player.call("getreceivedbyaddress",a,1) for a in daddresses.values())
+        self.assertEqual(total,Decimal("20")-Decimal(draw["networkFee"]))
+
+    def test_address_check_pending_deposits_and_two_decimal_stakes(self):
+        external=self.player.call("getnewaddress")
+        own=self.custodian.call("getnewaddress")
+        valid=lambda a:self.response(self.client.post("/api/validate-address",json={"address":a}))["valid"]
+        self.assertTrue(valid(external))
+        self.assertFalse(valid(own))
+        self.assertFalse(valid("PnotARealAddress1111111111111"))
+        bad=self.client.post("/api/matches",json={"external_id":uuid.uuid4().hex,"stake":"1.234",
+                                                 "white_address":external,"black_address":self.player.call("getnewaddress")})
+        self.assertEqual(bad.status_code,422)
+        named=self.client.post("/api/matches",json={"external_id":uuid.uuid4().hex,"stake":"2",
+                                                   "white_address":external,"black_address":own})
+        self.assertEqual(named.status_code,422)
+        self.assertIn("Black",named.json()["detail"])
+        url,game,addresses=self.create("3")
+        self.deposit(game,"white","1.5")
+        wait_until(lambda:self.response(self.client.get(url)).get("whitePending")==1.5)
+        self.assertEqual(self.response(self.client.get(url))["whiteDeposit"],0)
+        self.mine()
+        state=self.response(self.client.get(url))
+        self.assertEqual((state["whiteDeposit"],state["whitePending"]),(1.5,0))
+        self.assertIn("White needs 1.5 more PEP.",state["underDepositMessage"])
+        # Every coin in the escrow wallet carries a pepchess: label (dedicated wallet check).
+        for u in self.custodian.call("listunspent",0):
+            self.assertTrue(u["account"].startswith("pepchess:"),u)
+        self.response(self.client.post(url+"/abort"))
 
 
 if __name__=="__main__":

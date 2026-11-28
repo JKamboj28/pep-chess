@@ -134,6 +134,9 @@ code,
   font-size: 13px;
   letter-spacing: 0.04em;
 }
+.site-header nav button {
+  white-space: nowrap;
+}
 .site-header nav button:hover,
 .site-header nav button.current {
   color: var(--text);
@@ -1224,6 +1227,11 @@ cg-board square.current-premove {
     grid-template-columns: 1fr;
   }
 }
+@media (min-width: 1260px) {
+  .round__side .slots {
+    grid-template-columns: 1fr;
+  }
+}
 
 /* Dialogs ----------------------------------------------------------- */
 dialog {
@@ -1565,5 +1573,11 @@ input[type="range"] {
   }
   .brand span {
     display: none;
+  }
+  .wide-only {
+    display: none;
+  }
+  .site-header-in {
+    gap: 8px;
   }
 }

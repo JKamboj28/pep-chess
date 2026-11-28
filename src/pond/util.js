@@ -27,3 +27,7 @@ export function download(name, content) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 3000);
 }
+export function fmtPep(value) {
+  const n = Number(value || 0);
+  return n.toLocaleString("en-NZ", { maximumFractionDigits: 8 });
+}

@@ -33,8 +33,8 @@ function stakeValue(value) {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value !== "string" && typeof value !== "number") throw new GameError(400, "Invalid PEP amount.");
   const text = String(value).trim();
-  const match = /^(0|[1-9]\d{0,7})(?:\.(\d{1,8}))?$/.exec(text);
-  if (!match) throw new GameError(400, "Enter a PEP stake using up to 8 decimal places.");
+  const match = /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(text);
+  if (!match) throw new GameError(400, "Enter a PEP stake with at most two decimal places.");
   const fraction = (match[2] || "").replace(/0+$/, "");
   const whole = Number(match[1]);
   if (whole === 0 && !fraction) return null;

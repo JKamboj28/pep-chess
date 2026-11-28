@@ -85,15 +85,31 @@ async def storage_error(request, exc):
 def health(authorization: str = Header(default="")):
     if authorization:
         require_service(authorization)
-    base = {"minStake": wallet.coins(wallet.MIN_STAKE), "maxStake": wallet.coins(wallet.MAX_STAKE),
-            "confirmations": wallet.confirmations()}
+    base = {"confirmations": wallet.confirmations()}
     try:
+        low, high = wallet.stake_limits()
+        bps, _ = wallet.platform_fee()
+        base.update({"minStake": wallet.coins(low), "maxStake": wallet.coins(high), "platformFeeBps": bps})
         if len(os.getenv("PEP_SERVICE_TOKEN", "")) < 32:
             raise WalletError("Escrow service credentials are not configured.")
         chain = wallet.check_wallet()
         return {"ok": True, "chain": chain, **base}
-    except WalletError:
-        return JSONResponse(status_code=503, content={"ok": False, **base, "detail": "PEP wallet unavailable."})
+    except WalletError as exc:
+        # The reason is for the operator (it is only visible with the service
+        # token or in the service log), never wallet credentials.
+        log.warning("Escrow unavailable: %s", exc)
+        detail = str(exc) if authorization else "PEP wallet unavailable."
+        return JSONResponse(status_code=503, content={"ok": False, **base, "detail": detail})
+
+
+class AddressRequest(BaseModel):
+    address: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/api/validate-address", dependencies=private)
+def validate_address(req: AddressRequest):
+    chain = wallet.check_wallet()
+    return {"valid": wallet.external_address(req.address.strip()), "chain": chain}
 
 
 @app.post("/api/matches", dependencies=private)
@@ -102,8 +118,12 @@ def create_match(req: CreateMatchRequest):
         stake = wallet.units(req.stake)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    if stake and not wallet.MIN_STAKE <= stake <= wallet.MAX_STAKE:
-        raise HTTPException(422, "Stake must be between 1 and 10,000,000 PEP.")
+    if stake:
+        low, high = wallet.stake_limits()
+        if not low <= stake <= high:
+            raise HTTPException(422, f"Stake must be between {wallet.coins(low)} and {wallet.coins(high)} PEP.")
+        if stake % wallet.STAKE_STEP:
+            raise HTTPException(422, "Stakes use at most two decimal places.")
     if stake and not req.external_id:
         raise HTTPException(422, "A stable game ID is required for a paid match.")
     match_id = escrow.create(req.external_id, stake, req.white_address.strip(), req.black_address.strip())
@@ -113,7 +133,7 @@ def create_match(req: CreateMatchRequest):
 @app.get("/api/matches/{match_id}", dependencies=private)
 def get_match(match_id: str):
     escrow.reconcile(match_id)
-    return escrow.view(match_id)
+    return {**escrow.view(match_id), **escrow.pending(match_id)}
 
 
 @app.post("/api/matches/{match_id}/abort", dependencies=private)

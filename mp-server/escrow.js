@@ -4,7 +4,8 @@ const { GameError } = require("./game");
 
 const STATE_KEYS = ["whiteDeposit", "blackDeposit", "confirmedDeposits", "networkFee", "paymentMessage",
   "whiteExtraAmount", "blackExtraAmount", "whiteExtraRefunded", "blackExtraRefunded", "txIds",
-  "whiteDepositExact", "blackDepositExact", "networkFeeExact", "whiteEscrow", "blackEscrow"];
+  "whiteDepositExact", "blackDepositExact", "networkFeeExact", "whiteEscrow", "blackEscrow",
+  "whitePending", "blackPending", "underDepositMessage", "confirmations", "platformFeeBps", "platformFee"];
 
 function escrowService({ apiBase, token, fetchImpl = fetch, commit, tryStart, pollMs = 5000, now = Date.now }) {
   const jobs = new Map();
@@ -44,8 +45,11 @@ function escrowService({ apiBase, token, fetchImpl = fetch, commit, tryStart, po
     if (!healthPromise) healthPromise = request("/health").then(data => ({
       stakingAvailable: data.ok === true && ["regtest", "test", "main"].includes(data.chain),
       chain: data.chain || null, minStake: data.minStake || "1", maxStake: data.maxStake || "10000000",
-      confirmations: data.confirmations || 1
-    })).catch(() => ({ stakingAvailable: false, chain: null })).then(value => {
+      confirmations: data.confirmations || 1, platformFeeBps: data.platformFeeBps || 0
+    })).catch(err => {
+      if (err?.message) console.warn("PEP wallet unavailable:", err.message);
+      return { stakingAvailable: false, chain: null };
+    }).then(value => {
       healthCache = { value, expires: now() + 5000 };
       return value;
     }).finally(() => { healthPromise = null; });
@@ -143,8 +147,20 @@ function escrowService({ apiBase, token, fetchImpl = fetch, commit, tryStart, po
     jobs.set(game.id, promise);
     return promise;
   }
+  // Ask the wallet whether a payout address is a valid external address on
+  // its network, so a typo is reported to the player who entered it at once.
+  async function validateAddress(address) {
+    const wallet = await health();
+    if (!wallet.stakingAvailable) throw new GameError(503, "The PEP wallet is offline. Try again shortly.");
+    const data = await request("/api/validate-address", { address });
+    if (data.valid !== true) {
+      throw new GameError(400, "That is not a valid Pepecoin " + (wallet.chain === "main" ? "" : wallet.chain + " ") +
+        "address you own (it must start with " + (wallet.chain === "main" ? "P" : "m or n") + " and must not be a PEP Chess deposit address).");
+    }
+    return true;
+  }
   async function stop() { stopping = true; await Promise.allSettled(jobs.values()); }
-  return { health, schedule, stop };
+  return { health, schedule, stop, validateAddress };
 }
 
 module.exports = { escrowService };

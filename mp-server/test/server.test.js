@@ -76,6 +76,7 @@ function wallet() {
     const route = new URL(url).pathname;
     const body = req.body ? JSON.parse(req.body) : {};
     if (route === "/health") return json({ ok: true, chain: wallet.chain });
+    if (route === "/api/validate-address") return json({ valid: !String(body.address).includes("bad"), chain: wallet.chain });
     if (route === "/api/matches") {
       if (wallet.blockCreate) await wallet.blockCreate;
       wallet.createKeys.push(body.external_id);
@@ -149,10 +150,10 @@ test("free game, server-owned turns and moves, private seats, simultaneous tabs,
 
 test("initial funding holds both clocks, keeps seat escrow private, and automatically settles the authoritative winner across transport loss", async t => {
   const w = wallet(), s = await start(t, { serviceToken, fetchImpl: w.fetch });
-  const host = await s.room({ stake: "1.12345678", creatorAddress: whiteAddress, timeMs: 60000 });
+  const host = await s.room({ stake: "1.12", creatorAddress: whiteAddress, timeMs: 60000 });
   assert.equal((await s.call("/api/games/" + host.gameId + "/join", {})).status, 409);
   assert.equal((await s.call("/api/games/" + host.gameId + "/join", { expectedStake: "1", expectedChain: "main" })).status, 409);
-  const guest = await s.join(host.gameId, "1.12345678"), white = await s.connect(host), black = await s.connect(guest);
+  const guest = await s.join(host.gameId, "1.12"), white = await s.connect(host), black = await s.connect(guest);
   const url = "/api/games/" + host.gameId;
   s.advance(600000);
   assert.equal((await s.snapshot(host)).status, "funding");
@@ -163,7 +164,7 @@ test("initial funding holds both clocks, keeps seat escrow private, and automati
   assert.equal((await black.act("set_pep_info", { address: whiteAddress })).ok, false);
   assert.equal((await black.act("set_pep_info", { address: blackAddress })).ok, true);
   await until(async () => (await s.snapshot(host)).pep.status === "waiting_for_deposits");
-  assert.equal(w.stake, "1.12345678");
+  assert.equal(w.stake, "1.12");
   assert.deepEqual(w.createKeys, [host.gameId]);
   const own = (await s.snapshot(host)).pep, theirs = (await s.snapshot(guest)).pep, publicState = await s.snapshot(host, false);
   assert.equal(own.escrowAddress, "white-private-escrow");
@@ -226,7 +227,8 @@ test("pre-play cancellation during escrow creation recovers and refunds; post-cl
 test("recoverable address errors unlock fields; funded games cannot be created while wallet is unavailable", async t => {
   const none = await start(t);
   assert.equal((await none.call("/api/games", { stake: "1" })).status, 503);
-  for (const stake of ["-1", "0.5", "NaN", "1e2", "10000000.01", "1.000000001"]) assert.throws(() => stakeValue(stake));
+  for (const stake of ["-1", "0.5", "NaN", "1e2", "10000000.01", "1.000000001", "1.123"]) assert.throws(() => stakeValue(stake));
+  assert.equal(stakeValue("12.5"), "12.5");
   const w = wallet(), s = await start(t, { serviceToken, fetchImpl: w.fetch });
   w.invalid = true;
   const h = await s.room({ stake: "1", creatorAddress: whiteAddress });

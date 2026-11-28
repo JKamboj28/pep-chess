@@ -1,6 +1,7 @@
 // The PEP wager panel: payout addresses, both deposit slots side by side,
 // and settlement receipts. All amounts come from the server's escrow record.
 import React, { useState } from "react";
+import { fmtPep } from "./util.js";
 
 const STEP_TEXT = {
   awaiting_addresses: "Both players enter a payout address.",
@@ -13,10 +14,6 @@ const STEP_TEXT = {
   aborted: "Room closed. Deposits refunded.",
 };
 
-export function fmtPep(value) {
-  const n = Number(value || 0);
-  return n.toLocaleString("en-NZ", { maximumFractionDigits: 8 });
-}
 
 function Slot({ side, pep, mine, label }) {
   const deposit = Number(pep[side + "Deposit"] || 0);
@@ -65,7 +62,15 @@ function Slot({ side, pep, mine, label }) {
   );
 }
 
-export default function PepPanel({ pep, seat, gameStatus, onSetAddress, onCopy, busy }) {
+function stepText(pep, result) {
+  if (pep.status === "settled" && result) {
+    if (result === "1/2-1/2") return "Draw: both stakes were returned to their payout addresses.";
+    return "Paid out: the pot went to " + (result === "1-0" ? "White" : "Black") + "’s payout address.";
+  }
+  return STEP_TEXT[pep.status] || pep.status?.replaceAll("_", " ");
+}
+
+export default function PepPanel({ pep, seat, gameStatus, result, onSetAddress, onCopy, busy }) {
   const [address, setAddress] = useState("");
   if (!pep?.stake) return null;
   const locked = Boolean(pep.matchId) || ["creating", "ready_to_play", "settling", "settled", "refunding", "aborted"].includes(pep.status) || gameStatus === "playing" || gameStatus === "ended";
@@ -74,6 +79,7 @@ export default function PepPanel({ pep, seat, gameStatus, onSetAddress, onCopy, 
   const stake = Number(pep.stake);
   const showDeposit = pep.escrowAddress && pep.status === "waiting_for_deposits";
   const fee = Number(pep.platformFeeBps || 0);
+  const owed = Math.max(0, Math.round((stake - Number(pep[seat + "Deposit"] || 0) - Number(pep[seat + "Pending"] || 0)) * 1e8) / 1e8);
   return (
     <section className="pep-panel" aria-label="PEP wager">
       <header>
@@ -87,7 +93,7 @@ export default function PepPanel({ pep, seat, gameStatus, onSetAddress, onCopy, 
         </div>
       </header>
       <p className={"pep-step" + (pep.error ? " err" : "")} role="status">
-        {pep.error || STEP_TEXT[pep.status] || pep.status?.replaceAll("_", " ")}
+        {pep.error || stepText(pep, result)}
       </p>
 
       <div className={"address-box" + (locked ? " locked" : "")}>
@@ -125,9 +131,15 @@ export default function PepPanel({ pep, seat, gameStatus, onSetAddress, onCopy, 
 
       {showDeposit && (
         <div className="deposit-box">
-          <span>
-            Send exactly <b>{fmtPep(Math.max(0, stake - Number(pep[seat + "Deposit"] || 0) - Number(pep[seat + "Pending"] || 0)) || stake)} PEP</b> to your deposit address
-          </span>
+          {owed > 0 ? (
+            <span>
+              Send exactly <b>{fmtPep(owed)} PEP</b> to your deposit address
+            </span>
+          ) : (
+            <span>
+              Received. Waiting for {pep.confirmations || 1} confirmation{(pep.confirmations || 1) > 1 ? "s" : ""} (about a minute per block).
+            </span>
+          )}
           <code className="addr big">{pep.escrowAddress}</code>
           <button type="button" className="secondary" onClick={() => onCopy(pep.escrowAddress)}>
             Copy deposit address

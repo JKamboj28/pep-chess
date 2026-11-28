@@ -39,7 +39,7 @@ class RulesTests(unittest.TestCase):
 
     def test_invalid_terms_never_call_the_wallet(self):
         with patch.object(wallet, "pep_rpc", side_effect=AssertionError("Invalid terms reached wallet")):
-            for value in ["-1", "0.1", "10000001", "1.000000001", "NaN", "Infinity"]:
+            for value in ["-1", "0.1", "10000001", "1.000000001", "1.001", "NaN", "Infinity"]:
                 reply = self.client.post("/api/matches", json={"external_id":"test","stake":value})
                 self.assertEqual(reply.status_code, 422, value)
             self.assertEqual(self.client.post("/api/matches", json={"stake":10}).status_code, 422)
@@ -48,6 +48,34 @@ class RulesTests(unittest.TestCase):
         created = self.client.post("/api/matches", json={"external_id":"room"}).json()
         self.assertEqual(self.client.post("/api/matches", json={"external_id":"room"}).json()["matchId"],created["matchId"])
         self.assertEqual(self.client.post("/api/matches", json={"external_id":"room","stake":"5"}).status_code,409)
+
+    def test_shared_wallet_and_mainnet_switch_disable_staking(self):
+        replies = {
+            "getblockchaininfo": {"chain": "regtest", "headers": 5, "blocks": 5},
+            "getblockhash": wallet.GENESIS["regtest"],
+            "getwalletinfo": {},
+            "listunspent": [{"txid": "a", "vout": 0, "account": "pepchess:m:white:deposit"},
+                            {"txid": "b", "vout": 1, "account": ""}],
+        }
+        wallet._dedicated["checked"] = 0.0
+        with patch.object(wallet, "pep_rpc", side_effect=lambda method, params=None: replies[method]), \
+                patch.dict(os.environ, PEP_CHAIN="regtest"):
+            shared = self.client.get("/health")
+            self.assertEqual(shared.status_code, 503)
+            self.assertIn("not PEP Chess escrow", shared.json()["detail"])
+            self.assertEqual(TestClient(main.app).get("/health").json()["detail"], "PEP wallet unavailable.")
+            replies["listunspent"] = replies["listunspent"][:1]
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            with patch.dict(os.environ, PEP_CHAIN="main"):
+                closed = self.client.get("/health")
+                self.assertEqual(closed.status_code, 503)
+                self.assertIn("PEP_ENABLE_MAINNET", closed.json()["detail"])
+            with patch.dict(os.environ, PEP_PLATFORM_FEE_BPS="250"):
+                self.assertEqual(self.client.get("/health").status_code, 503)  # no fee address
+            with patch.dict(os.environ, PEP_MIN_STAKE="5", PEP_MAX_STAKE="500"):
+                limits = self.client.get("/health").json()
+                self.assertEqual((limits["minStake"], limits["maxStake"]), ("5", "500"))
+                self.assertEqual(self.client.post("/api/matches", json={"external_id": "x", "stake": "501"}).status_code, 422)
 
 
 if __name__ == "__main__":

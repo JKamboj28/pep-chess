@@ -78,6 +78,10 @@ function createServer(options = {}) {
         whiteEscrow: seat === "white" ? p.whiteEscrow : null, blackEscrow: seat === "black" ? p.blackEscrow : null,
         matchId: seat ? p.matchId : null, whiteDeposit: p.whiteDeposit, blackDeposit: p.blackDeposit, confirmedDeposits: p.confirmedDeposits,
         txIds: seat ? p.txIds : [], networkFee: p.networkFee, paymentMessage: p.paymentMessage,
+        myAddress: seat ? (p[seat + "Address"] || null) : null,
+        whitePending: p.whitePending || 0, blackPending: p.blackPending || 0,
+        underDepositMessage: p.underDepositMessage || "", confirmations: p.confirmations || null,
+        platformFeeBps: p.platformFeeBps || 0, platformFee: p.platformFee || "0",
         whiteDepositExact: p.whiteDepositExact, blackDepositExact: p.blackDepositExact, networkFeeExact: p.networkFeeExact,
         whiteExtraAmount: p.whiteExtraAmount || 0, blackExtraAmount: p.blackExtraAmount || 0,
         whiteExtraRefunded: !!p.whiteExtraRefunded, blackExtraRefunded: !!p.blackExtraRefunded
@@ -148,13 +152,21 @@ function createServer(options = {}) {
     const stake = stakeValue(body.stake);
     const capabilities = stake ? await escrow.health() : null;
     if (stake && !capabilities.stakingAvailable) throw new GameError(503, "The PEP wallet is offline. Free rooms are available.");
+    if (stake && (Number(stake) < Number(capabilities.minStake) || Number(stake) > Number(capabilities.maxStake))) {
+      throw new GameError(400, "The stake must be between " + capabilities.minStake + " and " + capabilities.maxStake + " PEP.");
+    }
+    if (stake && body.creatorAddress) await escrow.validateAddress(String(body.creatorAddress).trim());
     prior = existingAdmission(); // Wallet readiness may have yielded to a concurrent retry.
     if (prior) return res.json(prior);
     if (games.size >= maxRooms) throw new GameError(503, "The game server has reached its room limit.");
     let id = keyedId || randomBytes(6).toString("hex");
     while (games.has(id)) id = randomBytes(6).toString("hex");
     const { game, creator, token } = createGame(id, body, now(), clockMs, key);
-    if (stake) game.pep.chain = capabilities.chain;
+    if (stake) {
+      game.pep.chain = capabilities.chain;
+      game.pep.platformFeeBps = capabilities.platformFeeBps || 0;
+      game.pep.confirmations = capabilities.confirmations || 1;
+    }
     store.save(game);
     games.set(id, game);
     res.status(201).json(admission(game, creator, token));
@@ -165,8 +177,10 @@ function createServer(options = {}) {
     const seat = req.headers.authorization ? reqSeat(req, game) : null;
     res.json(state(game, seat));
   }));
-  app.post("/api/games/:id/join", route((req, res) => {
+  app.post("/api/games/:id/join", route(async (req, res) => {
     const game = roomById(req.params.id);
+    const joinAddress = game.pep.stake && typeof req.body?.address === "string" && req.body.address.trim();
+    if (joinAddress) await escrow.validateAddress(joinAddress);
     const seat = other(game.creator);
     const key = requestKey(req);
     if (key && game.tokens[seat]) {
@@ -178,9 +192,14 @@ function createServer(options = {}) {
     if (stakeValue(req.body?.expectedStake) !== game.pep.stake || (req.body?.expectedChain && req.body.expectedChain !== game.pep.chain)) {
       throw new GameError(409, "Confirm this room’s stake and wallet network before joining.");
     }
+    if (joinAddress && joinAddress === game.pep[game.creator + "Address"]) {
+      throw new GameError(400, "Use your own payout address. That one belongs to your opponent.");
+    }
     const token = issueToken(game, seat, key);
+    if (joinAddress) game.pep[seat + "Address"] = joinAddress;
     game.status = game.pep.stake ? "funding" : "waiting";
     commit(game);
+    void escrow.schedule(game, true);
     res.json(admission(game, seat, token));
   }));
   app.get("/api/games/:id/pep/status", route((req, res) => {
@@ -280,7 +299,26 @@ function createServer(options = {}) {
       broadcast(game);
       return payload;
     }));
-    const actions = ["move", "offer_draw", "accept_draw", "decline_draw", "resign", "abort", "set_pep_info"];
+    // Payout addresses are checked with the wallet before they are stored.
+    socket.on("set_pep_info", async (raw, ack) => {
+      const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      const reply = typeof ack === "function" ? ack : null;
+      try {
+        const game = roomById(socket.data.gameId);
+        const address = typeof body.address === "string" ? body.address.trim() : "";
+        if (game.pep.stake && address) await escrow.validateAddress(address);
+        takeAction(game, socket.data.seat, "set_pep_info", { ...body, address }, now());
+        commit(game);
+        void escrow.schedule(game, true);
+        reply?.({ ok: true });
+      } catch (err) {
+        const error = err instanceof GameError ? err.message : "The payout address could not be saved.";
+        if (!(err instanceof GameError)) console.error("Address update failed:", err.message);
+        socket.emit("error_msg", { error });
+        reply?.({ ok: false, error });
+      }
+    });
+    const actions = ["move", "offer_draw", "accept_draw", "decline_draw", "resign", "abort"];
     for (const event of actions) socket.on(event, handle(body => {
       const game = roomById(socket.data.gameId);
       checkClock(game);
