@@ -1,0 +1,13 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795826824819,
+      "tag": "0000_pond_rooms",
+      "breakpoints": true
+    }
+  ]
+}

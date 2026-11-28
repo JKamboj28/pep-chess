@@ -1,0 +1,10 @@
+PEP Chess artwork
+
+pepecoin.png and favicon.png are raster exports of the Pepecoin Network frog icon from the official Pepecoin Brand Kit, Pepecoin_onWhite_IconOnly-RGB [Converted].svg. The supplied icon retains its original design and colors. Original brand artwork belongs to its respective rights holders.
+
+Brand kit: https://pepecoin.com/pepecoin_brand_kit.zip
+Pepecoin Network: https://pepecoin.com/
+
+arena.webp is a custom AI-assisted illustration made for PEP Chess using the official frog icon as its character reference. It depicts the frog studying a knight at a moonlit pond. This illustration is community game artwork.
+
+bot-easy.webp, bot-medium.webp, and bot-hard.webp are original AI-assisted opponent portraits made for PEP Chess. They depict the community frog as a café player, club tactician, and moonlit grandmaster, using the same brand icon and arena illustration as references.

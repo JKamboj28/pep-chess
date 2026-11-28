@@ -1,39 +1,56 @@
+"""Pepecoin Core 1.1 JSON-RPC. Keep credentials and wallet errors off the wire."""
+import base64
 import json
 import os
-import requests
+from decimal import Decimal
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-# === PEP RPC SETTINGS (hard-coded) ===
-# These must match your pepecoin.conf
-#RPC_URL = "http://127.0.0.1:22555"  # default local PEP node port
-#RPC_USER = "jkam28"            # <-- choose a username
-#RPC_PASSWORD = "F4p3P_9r1uE4k1wq3G7zA9mJ2xN5sL8" 
+class WalletError(Exception):
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
-DEFAULT_RPC_URL = "http://127.0.0.1:22555"
-DEFAULT_RPC_USER = "jkam28"
-DEFAULT_RPC_PASSWORD = "F4p3P_9r1uE4k1wq3G7zA9mJ2xN5sL8"
 
-RPC_URL = os.getenv("PEP_RPC_URL", DEFAULT_RPC_URL)
-RPC_USER = os.getenv("PEP_RPC_USER", DEFAULT_RPC_USER)
-RPC_PASSWORD = os.getenv("PEP_RPC_PASSWORD", DEFAULT_RPC_PASSWORD)
+class NoRedirect(HTTPRedirectHandler):
+    # Wallet Basic credentials belong to the configured endpoint only.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 
 def pep_rpc(method, params=None):
-    """
-    Call the local Pepecoin JSON-RPC node.
-    """
-    payload = {
-        "jsonrpc": "1.0",
-        "id": "pep-chess",
-        "method": method,
-        "params": params or [],
-    }
-    resp = requests.post(
-        RPC_URL,
-        auth=(RPC_USER, RPC_PASSWORD),
-        data=json.dumps(payload),
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    cookie = os.getenv("PEP_RPC_COOKIE")
+    if cookie:
+        try:
+            credentials = Path(cookie).read_text().strip()
+        except OSError as exc:
+            raise WalletError("Wallet cookie unavailable.") from exc
+    else:
+        user, password = os.getenv("PEP_RPC_USER"), os.getenv("PEP_RPC_PASSWORD")
+        if not user or not password:
+            raise WalletError("Wallet credentials are not configured.")
+        credentials = user + ":" + password
+    url = os.getenv("PEP_RPC_URL", "http://127.0.0.1:18332")
+    auth = base64.b64encode(credentials.encode()).decode()
+    request = Request(url, json.dumps({"id": "pep-chess", "method": method,
+                        "params": params or []}).encode(), headers={
+        "Content-Type": "application/json", "Authorization": "Basic " + auth})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=5) as response:
+            data = json.load(response, parse_float=Decimal)
+    except HTTPError as exc:
+        try:
+            with exc:
+                data = json.load(exc, parse_float=Decimal)
+        except (OSError, ValueError) as parse_error:
+            raise WalletError("Wallet rejected the RPC request.") from parse_error
+    except (OSError, URLError, ValueError) as exc:
+        raise WalletError("Wallet connection unavailable.") from exc
+    if not isinstance(data, dict) or ("result" not in data and not data.get("error")):
+        raise WalletError("Invalid wallet response.")
     if data.get("error"):
-        raise RuntimeError(data["error"])
+        error = data["error"]
+        raise WalletError(error.get("message", "Wallet request failed."), error.get("code"))
     return data["result"]
