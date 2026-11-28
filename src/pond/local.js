@@ -91,6 +91,21 @@ export function moveLocal(state, move, now = Date.now()) {
   return ending ? finish(next, ...ending, now, chess) : next
 }
 
+// Undo the last `plies` half-moves of a game still in progress (bot games
+// take back the player's move and the bot's reply together). Clocks keep the
+// time already spent, as on Lichess.
+export function takebackLocal(state, plies = 1, now = Date.now()) {
+  const current = tickLocal(state, now)
+  if (current.status !== 'playing' || plies < 1 || current.moves.length < plies) return current
+  const moves = current.moves.slice(0, current.moves.length - plies)
+  const chess = new Chess(current.initialFen || DEFAULT_POSITION)
+  for (const move of moves) chess.move(move)
+  const clock = { ...clockAt(current, now), active: chess.turn() }
+  if (!moves.length) clock.running = false
+  return { ...current, moves, fen: chess.fen(), turn: chess.turn(), pgn: chess.pgn(), clock,
+    timestamp: Math.max(current.timestamp, now), takebacks: (current.takebacks || 0) + 1 }
+}
+
 export function endLocal(state, action, side = state.turn, now = Date.now()) {
   const current = tickLocal(state, now)
   if (current.status !== 'playing') return current

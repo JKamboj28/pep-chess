@@ -30,3 +30,6 @@ Thumbs.db
 
 .venv/
 *.sqlite*
+
+# Copied from node_modules/stockfish at build time
+public/engine/

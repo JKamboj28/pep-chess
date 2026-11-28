@@ -25,6 +25,10 @@ const paths = {
   pawn: "M8 19h8 M6 21h12 M9 17l2-6a4 4 0 112 0l2 6z",
   reset: "M4 10a8 8 0 111 8 M4 4v6h6",
   check: "M4 12l5 5L20 6",
+  gear: "M12 9a3 3 0 100 6 3 3 0 000-6z M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z",
+  first: "M17 5l-7 7 7 7 M7 5v14",
+  last: "M7 5l7 7-7 7 M17 5v14",
+  undo: "M9 14L4 9l5-5 M4 9h11a5 5 0 010 10h-3",
   link: "M10 14l4-4 M8 16l-1 1a3 3 0 11-4-4l5-5a3 3 0 014 0 M16 8l1-1a3 3 0 114 4l-5 5a3 3 0 01-4 0",
 };
 export function Icon({ name, size = 18 }) {
@@ -57,7 +61,7 @@ export function IconButton({ icon, label, ...props }) {
     </button>
   );
 }
-export function Modal({ title, close, children }) {
+export function Modal({ title, close, children, wide = false }) {
   const ref = useRef(null);
   useEffect(() => {
     const el = ref.current;
@@ -67,6 +71,7 @@ export function Modal({ title, close, children }) {
   return (
     <dialog
       ref={ref}
+      className={wide ? "wide" : ""}
       onCancel={close}
       onClick={(e) => {
         if (e.target === e.currentTarget) close();

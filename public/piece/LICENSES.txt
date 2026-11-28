@@ -1,0 +1,16 @@
+Chess piece sets, copied unchanged from the Lichess source tree
+(lichess-org/lila, public/piece). Authors and licences per COPYING.md there:
+
+cburnett   Colin M.L. Burnett                 GPLv2+
+merida     Armando Hernandez Marroquin        GPLv2+
+chessnut   Alexis Luengas                     Apache 2.0
+fantasy    Maurizio Monge                     MIT
+spatial    Maurizio Monge                     MIT
+celtic     Maurizio Monge                     MIT
+pixel      therealqtpi                        AGPLv3+
+mpchess    Maxime Chupin                      GPLv3+
+rhosgfx    RhosGFX                            CC0 1.0
+pirouetti  pirouetti                          AGPLv3+
+
+Only sets whose licences allow free redistribution, including commercial use,
+are included.
