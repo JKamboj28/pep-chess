@@ -401,6 +401,75 @@ await test("online reconnection keeps the seat and the position", async () => {
   await b.context.close();
 });
 
+await test("hint arrow, keyboard move navigation, board resize handle, archive replay", async () => {
+  const { page, context, errors } = await open();
+  await startBot(page, { level: 3, color: "w" });
+  await clickMove(page, "e2", "e4");
+  await waitMoves(page, 2, 20000);
+  await page.click('button[title="Hint"]');
+  await page.waitForFunction(() => document.querySelectorAll(".cg-shapes g g, .cg-shapes g line").length > 0, null, { timeout: 15000 });
+  assert.match(await page.textContent(".toast"), /Hint: [a-h][1-8] → [a-h][1-8]/);
+  // keyboard: left goes back one ply, up to the start, down to the end
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator(".moves-grid .mv.active").textContent(), "e4");
+  await page.keyboard.press("ArrowUp");
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator(".moves-grid .mv.active").count(), 0);
+  assert.ok(await page.locator(".back-live").count(), "review mode offers a way back");
+  await page.keyboard.press("ArrowDown");
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator(".back-live").count(), 0);
+  // resize handle shrinks the board and persists the zoom
+  const before = (await page.locator("cg-board").boundingBox()).width;
+  const h = await page.locator(".cg-resize").boundingBox();
+  await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(h.x - 120, h.y - 120, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const after = (await page.locator("cg-board").boundingBox()).width;
+  assert.ok(after < before - 60, before + " -> " + after);
+  const zoom = await page.evaluate(() => JSON.parse(localStorage.getItem("pond.v1.settings")).zoom);
+  assert.ok(zoom < 85, "zoom saved: " + zoom);
+  // resign, then replay it from the archive
+  await page.click('button[title="Resign"]');
+  await page.click(".confirm-row .yes");
+  await page.waitForSelector(".end-card");
+  await page.click(".site-header nav button:has-text('Archive')");
+  await page.click(".archive-row > button");
+  await page.waitForSelector(".moves-grid .mv");
+  assert.ok((await sans(page)).length >= 2);
+  assert.match(await page.textContent(".result-wrap"), /0-1/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+await test("low-time warning sound when your clock crosses the Lichess threshold", async () => {
+  let g = newGame({ mode: "bot", color: "w", level: 1, timeMs: 60000 });
+  g = moveLocal(g, { from: "e2", to: "e4" });
+  g = moveLocal(g, { from: "e7", to: "e5" });
+  g.clock.whiteMs = 10600; // emergency threshold for 1+0 is 10 s
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  await context.addInitScript((json) => {
+    window.__pondSoundLog = true;
+    if (!sessionStorage.getItem("seeded")) {
+      const game = JSON.parse(json);
+      game.timestamp = Date.now();
+      localStorage.setItem("pond.v1.game", JSON.stringify(game));
+      localStorage.setItem("pond.v1.lastMode", JSON.stringify("local-game"));
+      sessionStorage.setItem("seeded", "1");
+    }
+  }, JSON.stringify(g));
+  const page = await context.newPage();
+  await page.goto(base + "/");
+  await page.waitForSelector(".rclock-bottom.running");
+  await page.waitForFunction(() => (window.__pondSounds || []).includes("lowTime"), null, { timeout: 5000 });
+  assert.ok(await page.locator(".rclock-bottom.emerg").count(), "clock turns red");
+  assert.match((await page.textContent(".rclock-bottom .time")).trim(), /^0:0\d\.\d$/);
+  await context.close();
+});
+
 await test("PEP wager is clearly offered and reports unavailability without a wallet", async () => {
   const { page, context } = await open();
   await page.waitForSelector(".mode-card.pep");
